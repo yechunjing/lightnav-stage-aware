@@ -32,6 +32,12 @@ from sa.paths import OUT, PAIRS          # noqa: E402
 from sa.rvq import RVQ                   # noqa: E402
 
 KL_POS = [0, 2, 3, 4]     # apos, l0, l1, l2（opos 两条指令各自不同，不计入）
+# apos 的块池化：27×48 格按 3×4 合并为 9×12 = 108 块，另加 3 个哨兵（左转 / 右转 / 停止）与 apos_0
+BLOCK = np.zeros(1300, dtype=np.int64)
+for _k in range(1, 1297):
+    _r, _c = divmod(_k - 1, 48)
+    BLOCK[_k] = 1 + (_r // 3) * 12 + _c // 4
+BLOCK[0], BLOCK[1297], BLOCK[1298], BLOCK[1299] = 0, 109, 110, 111
 
 
 def neighbours(pid: int) -> list[int]:
@@ -53,6 +59,7 @@ def main():
     ap.add_argument("--kl-steps", type=int, default=4)
     ap.add_argument("--delta", type=int, default=5)
     ap.add_argument("--out", default="")
+    ap.add_argument("--lora", default="", help="训练得到的 LoRA 权重（outputs/train/<tag>/lora_*.pt）")
     a = ap.parse_args()
 
     root = OUT / "forks" / a.split
@@ -76,10 +83,20 @@ def main():
     print(f"{len(pairs)} pairs with fork labels, {len(done)} done, {len(todo)} to go", flush=True)
 
     engine, bundle = M.load_engine("hf")
+    if a.lora:
+        from sa import lora as L
+        L.load_lora(bundle.model, Path(a.lora))
+        bundle.model.eval()
+        print(f"loaded LoRA {a.lora}", flush=True)
     tok = bundle.tokenizer
     allowed = M.allowed_ids(engine)
     apos_id = torch.tensor([tok.convert_tokens_to_ids(f"<apos_{k}>") for k in range(1300)], device=bundle.device)
     rvq = RVQ()
+    block = torch.tensor(BLOCK, device=bundle.device)
+
+    def pooled_apos(lp_row):
+        p = torch.softmax(lp_row[apos_id], 0)
+        return torch.zeros(112, device=p.device, dtype=p.dtype).index_add_(0, block, p).clamp_min(1e-12)
 
     def ids_of(ans):
         return M.action_token_ids(tok, ans)
@@ -97,6 +114,7 @@ def main():
         res["greedy"] = act
         if act is not None:
             traj = rvq.decode([act["act_l0"], act["act_l1"], act["act_l2"]])
+            res["traj"] = np.round(traj, 3).tolist()
             res["d_wa"] = round(float(np.linalg.norm(traj[:, :2] - WA[:, :2], axis=1).mean()), 4)
             res["d_wb"] = round(float(np.linalg.norm(traj[:, :2] - WB[:, :2], axis=1).mean()), 4)
         return res
@@ -136,10 +154,14 @@ def main():
                         st = M.encode_prompt(engine, video_all[: t + 1], instr)
                         _, full = M.continue_logprobs(engine, st, ids_of(answer(s, "a", opos)), keep_full=True)
                         rows.append(full[KL_POS])
+                        del st
                     la, lb = rows
                     pa, pb = la.exp(), lb.exp()
                     sym = 0.5 * ((pa * (la - lb)).sum(-1) + (pb * (lb - la)).sum(-1))
-                    kl.append({"t": t, "div": s["div"], "sym_kl": [round(float(x), 5) for x in sym]})
+                    qa, qb = pooled_apos(la[0]), pooled_apos(lb[0])
+                    blk = 0.5 * ((qa * (qa.log() - qb.log())).sum() + (qb * (qb.log() - qa.log())).sum())
+                    kl.append({"t": t, "div": s["div"], "sym_kl": [round(float(x), 5) for x in sym],
+                               "apos_block_kl": round(float(blk), 5)})
             row["kl"] = kl
             fo.write(json.dumps(row) + "\n")
             fo.flush()

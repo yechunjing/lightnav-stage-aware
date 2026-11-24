@@ -44,11 +44,22 @@ def block(rows, key):
         out[f"d̄ [{kind}]"] = float(np.mean(0.5 * (dA + dB)))
         out[f"Both+ [{kind}] %"] = 100 * float(np.mean((dA > 0) & (dB > 0)))
         out[f"  ΔA>0 / ΔB>0 [{kind}] %"] = f"{100 * np.mean(dA > 0):.1f} / {100 * np.mean(dB > 0):.1f}"
+    ga = [r[key]["A"]["greedy"] or {} for r in rows]
+    gb = [r[key]["B"]["greedy"] or {} for r in rows]
+    out["same apos %"] = 100 * float(np.mean([x.get("apos") == y.get("apos") for x, y in zip(ga, gb)]))
+    out["same l0 %"] = 100 * float(np.mean([x.get("act_l0") == y.get("act_l0") for x, y in zip(ga, gb)]))
+    tr = [(np.array(r[key]["A"]["traj"]), np.array(r[key]["B"]["traj"])) for r in rows
+          if "traj" in r[key]["A"] and "traj" in r[key]["B"]]
+    if tr:
+        gap = np.array([np.linalg.norm(x[:, :2] - y[:, :2], axis=1).mean() for x, y in tr])
+        out["greedy traj gap A vs B: mean m"] = float(gap.mean())
+        out["same traj (gap < 0.1 m) %"] = 100 * float(np.mean(gap < 0.1))
     ok = [r for r in rows if "d_wa" in r[key]["A"] and "d_wa" in r[key]["B"]]
     ca = np.array([r[key]["A"]["d_wa"] < r[key]["A"]["d_wb"] for r in ok])
     cb = np.array([r[key]["B"]["d_wb"] < r[key]["B"]["d_wa"] for r in ok])
     out["greedy branch: A correct / B correct %"] = f"{100 * ca.mean():.1f} / {100 * cb.mean():.1f}"
     out["greedy branch: both correct %"] = 100 * float(np.mean(ca & cb))
+    out["greedy branch: same branch under both %"] = 100 * float(np.mean(ca != cb))
     return out
 
 
@@ -69,6 +80,11 @@ def main():
     per_pos = np.mean([np.mean([x["sym_kl"] for x in r["kl"]], axis=0) for r in rows if r["kl"]], axis=0)
     print(f"\npre-fork symmetric KL: mean {np.mean(kl):.4f}, median {np.median(kl):.4f} "
           f"(per position apos/l0/l1/l2: {' '.join(f'{x:.4f}' for x in per_pos)}) over {len(kl)} pairs")
+    blk = [np.mean([x["apos_block_kl"] for x in r["kl"]]) for r in rows if r["kl"] and "apos_block_kl" in r["kl"][0]]
+    if blk:
+        traj_kl = [np.mean([np.mean(x["sym_kl"][1:]) for x in r["kl"]]) for r in rows if r["kl"]]
+        print(f"  apos block-pooled (3×4 cells) KL: mean {np.mean(blk):.4f}; trajectory tokens only (l0-l2): "
+              f"mean {np.mean(traj_kl):.4f}")
     lab = [r["label"] for r in rows]
     print(f"labels at t_f: codes differ {100 * np.mean([l['codes_a'] != l['codes_b'] for l in lab]):.1f}%, "
           f"l0 differs {100 * np.mean([l['codes_a'][0] != l['codes_b'][0] for l in lab]):.1f}%, "

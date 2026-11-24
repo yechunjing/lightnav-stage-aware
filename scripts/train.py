@@ -1,0 +1,178 @@
+"""阶段 3：阶段感知训练（LoRA）。在 lightnav 环境中运行。
+
+  ./run_lightnav.sh scripts/train.py --tag full --w-sft 1 --w-branch 1 --w-shared 0.2 --w-anchor 1
+
+每次迭代取一个有向分岔与一组指令对 (I_A, I_B)：
+  分岔时刻 t_f（共享导航历史 H_{t_f}）：
+    L_sft    = 两条指令下各自正确参考动作的逐 token 交叉熵（5 个 token）
+    L_branch = softplus(m − Δ_A) + softplus(m − Δ_B)，Δ 为 G 的长度归一化对数似然差
+    --g-tokens exact4：G = apos + 3 个轨迹 token 的精确 token（报告定义）
+    --g-tokens coarse：apos 取标签 ±1 格邻域的概率质量，轨迹只取第 0 级码字（不拟合细粒度标签偏差）
+  共同阶段 t_s ∈ T_s = {t < min(t_f − Δ, t_same)}（随机取一步，以共同参考动作 teacher forcing）：
+    L_shared = ½[KL(sg(p^A) ‖ p^B) + KL(sg(p^B) ‖ p^A)]（apos 与 3 个轨迹 token 位置）
+    L_anchor = KL(p_base ‖ p_θ)（I_A 下 5 个位置；LoRA 关闭即为基座，用来替代原始导航监督——
+               LightNav-0 未公开训练数据，直接用专家标签做全程 SFT 会改变模型自身的细粒度 token 偏好）
+权重为 0 的项不计算（对应消融配置）。视觉编码器冻结，只训练语言模型上的 LoRA。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from sa import lightnav_model as M          # noqa: E402
+from sa import lora as L                    # noqa: E402
+from sa.paths import OUT                    # noqa: E402
+from sa.train_data import ForkSet, answer, neighbours   # noqa: E402
+
+G_POS = [0, 2, 3, 4]       # apos, l0, l1, l2
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--split", default="train")
+    ap.add_argument("--tag", required=True)
+    ap.add_argument("--iters", type=int, default=3000)
+    ap.add_argument("--accum", type=int, default=4)
+    ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--warmup", type=int, default=50)
+    ap.add_argument("--rank", type=int, default=16)
+    ap.add_argument("--alpha", type=float, default=32.0)
+    ap.add_argument("--dropout", type=float, default=0.05)
+    ap.add_argument("--w-sft", type=float, default=1.0)
+    ap.add_argument("--w-branch", type=float, default=1.0)
+    ap.add_argument("--w-shared", type=float, default=0.2)
+    ap.add_argument("--w-anchor", type=float, default=1.0)
+    ap.add_argument("--margin", type=float, default=1.0)
+    ap.add_argument("--g-tokens", choices=["exact4", "coarse"], default="exact4")
+    ap.add_argument("--delta", type=int, default=5)
+    ap.add_argument("--max-tf", type=int, default=120, help="跳过 t_f 过大的样本（显存）")
+    ap.add_argument("--save-every", type=int, default=500)
+    ap.add_argument("--log-every", type=int, default=10)
+    ap.add_argument("--seed", type=int, default=0)
+    a = ap.parse_args()
+
+    out = OUT / "train" / a.tag
+    out.mkdir(parents=True, exist_ok=True)
+    json.dump(vars(a), open(out / "args.json", "w"), indent=1)
+    torch.manual_seed(a.seed)
+
+    data = ForkSet(a.split, delta=a.delta, max_tf=a.max_tf, seed=a.seed)
+    engine, bundle = M.load_engine("hf")
+    model = bundle.model
+    names = L.add_lora(model, r=a.rank, alpha=a.alpha, dropout=a.dropout)
+    params = L.lora_parameters(model)
+    print(f"LoRA on {len(names)} linear layers, {sum(p.numel() for p in params) / 1e6:.1f}M trainable params; "
+          f"{len(data)} forks", flush=True)
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    model.train()
+    opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=0.0)
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt, lambda i: min(1.0, (i + 1) / a.warmup) * 0.5 * (1 + math.cos(math.pi * min(i, a.iters) / a.iters)))
+    dev = bundle.device
+    apos_id = torch.tensor([bundle.tokenizer.convert_tokens_to_ids(f"<apos_{k}>") for k in range(1300)], device=dev)
+
+    def g_terms(lp, tok, ans):
+        """G 中各项的 log p：exact4 → [apos, l0, l1, l2]；coarse → [log P(apos ∈ N(label)), l0]。"""
+        if a.g_tokens == "exact4":
+            return tok[G_POS]
+        soft = torch.logsumexp(lp[0, apos_id[neighbours(ans["apos"])]], 0)
+        return torch.stack([soft, tok[2]])
+
+    def answer_lp(video, instr, ans):
+        """(5, V) 的 log 分布与 5 个目标 token 的 log p；只在答案位置计算 logits。"""
+        sample = M.build_sample(video, instr, bundle, answer=M.action_text(ans))
+        fwd, labels = M._forward_inputs(engine, sample)
+        pos = (labels != -100).nonzero(as_tuple=False).flatten()[:5]
+        out_ = model(**fwd, logits_to_keep=(pos - 1).to(dev), use_cache=False)
+        lp = torch.log_softmax(out_.logits[0].float(), -1)
+        tgt = labels[pos].to(dev)
+        return lp, lp.gather(1, tgt[:, None]).squeeze(1)
+
+    log_f = open(out / "log.jsonl", "a")
+    agg, t0 = {}, time.time()
+
+    def add(k, v):
+        agg.setdefault(k, []).append(float(v))
+
+    for it in range(a.iters):
+        for _ in range(a.accum):
+            s = data.sample()
+            f, p = s.fork, s.pair
+            hi = max(s.t_f, s.t_s or 0)
+            video_all = M.frames_to_tensor(list(data.frames(s.frames)[: hi + 1]), bundle)
+            st = f["steps"][s.t_f]
+
+            # ---- 分岔时刻：两条指令各自一侧，分别反传以控制显存
+            if a.w_sft > 0 or a.w_branch > 0:
+                video = video_all[: s.t_f + 1]
+                for side, instr, opos in (("a", p["instr_a"], st["opos_a"]), ("b", p["instr_b"], st["opos_b"])):
+                    other = "b" if side == "a" else "a"
+                    ans_c, ans_w = answer(st, side, opos), answer(st, other, opos)
+                    lp_c, tok_c = answer_lp(video, instr, ans_c)
+                    g_c = g_terms(lp_c, tok_c, ans_c)
+                    nll = -tok_c.mean() if a.g_tokens == "exact4" else -g_c.mean()
+                    loss = a.w_sft * nll
+                    add(f"nll_{side}", nll.item())
+                    if a.w_branch > 0:
+                        lp_w, tok_w = answer_lp(video, instr, ans_w)
+                        d = g_c.mean() - g_terms(lp_w, tok_w, ans_w).mean()
+                        loss = loss + a.w_branch * F.softplus(a.margin - d)
+                        add(f"delta_{side}", d.item())
+                    (loss / a.accum).backward()
+
+            # ---- 共同阶段
+            if s.t_s is not None and (a.w_shared > 0 or a.w_anchor > 0):
+                video = video_all[: s.t_s + 1]
+                ss = f["steps"][s.t_s]
+                lpA, _ = answer_lp(video, p["instr_a"], answer(ss, "a", ss["opos_a"]))
+                loss = 0.0
+                if a.w_anchor > 0:
+                    with torch.no_grad(), L.lora_disabled(model):
+                        lp0, _ = answer_lp(video, p["instr_a"], answer(ss, "a", ss["opos_a"]))
+                    kl0 = (lp0.exp() * (lp0 - lpA)).sum(-1).mean()
+                    loss = loss + a.w_anchor * kl0
+                    add("anchor_kl", kl0.item())
+                if a.w_shared > 0:
+                    lpB, _ = answer_lp(video, p["instr_b"], answer(ss, "a", ss["opos_b"]))
+                    la, lb = lpA[G_POS], lpB[G_POS]
+                    kab = (la.detach().exp() * (la.detach() - lb)).sum(-1).mean()
+                    kba = (lb.detach().exp() * (lb.detach() - la)).sum(-1).mean()
+                    sym = 0.5 * (kab + kba)
+                    loss = loss + a.w_shared * sym
+                    add("shared_kl", sym.item())
+                if torch.is_tensor(loss):
+                    (loss / a.accum).backward()
+            add("t_f", s.t_f)
+
+        gn = torch.nn.utils.clip_grad_norm_(params, 1.0)
+        opt.step()
+        sched.step()
+        opt.zero_grad(set_to_none=True)
+        add("grad_norm", gn.item())
+
+        if (it + 1) % a.log_every == 0:
+            row = {"iter": it + 1, "lr": sched.get_last_lr()[0], "sec_per_iter": (time.time() - t0) / a.log_every,
+                   "mem_gb": torch.cuda.max_memory_allocated() / 2**30}
+            row.update({k: float(np.mean(v)) for k, v in agg.items()})
+            if "delta_a" in agg:
+                row["both_pos"] = float(np.mean([x > 0 and y > 0 for x, y in zip(agg["delta_a"], agg["delta_b"])]))
+            log_f.write(json.dumps(row) + "\n")
+            log_f.flush()
+            print(" ".join(f"{k}={v:.4g}" if isinstance(v, float) else f"{k}={v}" for k, v in row.items()), flush=True)
+            agg, t0 = {}, time.time()
+        if (it + 1) % a.save_every == 0 or it + 1 == a.iters:
+            L.save_lora(model, out / f"lora_{it + 1}.pt", {"r": a.rank, "alpha": a.alpha, "iter": it + 1, "args": vars(a)})
+
+
+if __name__ == "__main__":
+    main()

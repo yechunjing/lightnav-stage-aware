@@ -1,0 +1,70 @@
+"""训练样本：从 gen_forks.py 的输出中抽取 (H, I_A, I_B, G_A, G_B, t_f, t_s)。"""
+
+from __future__ import annotations
+
+import collections
+import json
+import random
+from dataclasses import dataclass
+
+import numpy as np
+
+from sa.paths import OUT, PAIRS
+
+
+def answer(step: dict, branch: str, opos: int) -> dict:
+    c = step[f"codes_{branch}"]
+    return {"apos": step[f"apos_{branch}"], "opos": opos, "act_l0": c[0], "act_l1": c[1], "act_l2": c[2]}
+
+
+def neighbours(pid: int) -> list[int]:
+    """apos 格 pid 及其 ±1 格邻域（3×3）；哨兵（转向 / 停止）只含自身。"""
+    if not 1 <= pid <= 1296:
+        return [pid]
+    r, c = divmod(pid - 1, 48)
+    return [1 + rr * 48 + cc for rr in range(max(r - 1, 0), min(r + 2, 27)) for cc in range(max(c - 1, 0), min(c + 2, 48))]
+
+
+def t_same(fork: dict) -> int:
+    """两条分支参考动作（apos 与轨迹 token）首次不同的决策步。"""
+    return next((t for t, s in enumerate(fork["steps"])
+                 if s["apos_a"] != s["apos_b"] or s["codes_a"] != s["codes_b"]), fork["t_f"])
+
+
+@dataclass
+class Sample:
+    fork: dict
+    pair: dict
+    frames: str
+    t_f: int
+    t_s: int | None          # 共同阶段的一个决策步（可能不存在）
+
+
+class ForkSet:
+    def __init__(self, split: str, delta: int = 5, max_tf: int = 10**9, seed: int = 0):
+        self.root = OUT / "forks" / split
+        pairs = {json.loads(l)["pair_id"]: json.loads(l) for l in open(PAIRS / f"{split}.jsonl")}
+        self.forks = [json.loads(l) for l in open(self.root / "forks.jsonl")]
+        self.forks = [f for f in self.forks if f["t_f"] <= max_tf]
+        self.pairs = pairs
+        self.delta = delta
+        self.rng = random.Random(seed)
+        self._cache: collections.OrderedDict = collections.OrderedDict()
+
+    def __len__(self):
+        return len(self.forks)
+
+    def sample(self) -> Sample:
+        f = self.rng.choice(self.forks)
+        p = self.pairs[self.rng.choice(f["pair_ids"])]
+        hi = min(f["t_f"] - self.delta, t_same(f))
+        ts = self.rng.randrange(hi) if hi > 0 else None
+        return Sample(f, p, str(self.root / f["frames"]), f["t_f"], ts)
+
+    def frames(self, path: str) -> np.ndarray:
+        if path not in self._cache:
+            self._cache[path] = np.load(path)["rgb"]
+            if len(self._cache) > 16:
+                self._cache.popitem(last=False)
+        self._cache.move_to_end(path)
+        return self._cache[path]
