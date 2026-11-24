@@ -10,7 +10,7 @@
 线速度、角速度均低于下限时视为停止）。
 
 进入分支的判定：智能体离 v 至少 c_X = min(1.5 m, 0.8 × 该分支长度)，且到该分支（v 之后 5 m 内的参考路径）
-的距离小于到另一条分支与共同路段的距离、并在 1.0 m 以内；执行结束（停止或步数用尽）时仍未判定的，
+的距离小于到另一条分支与共同路段的距离、并在 1.0 m 以内（且智能体已到达 v 或已离开共同路段 0.5 m 以上）；执行结束（停止或步数用尽）时仍未判定的，
 若已离开 v 0.5 m 以上且明显更靠近某条分支（距离差 > 0.2 m、距离 < 1.0 m），按最近分支计。报告原定义“到达该分支下一节点 1.0 m 范围内”
 在下一节点离 v 很近时会失效（如 v 与下一节点相距 0.9 m，智能体一到 v 就被判为进入该分支），
 这里同时记录该口径（entered_node）供对照。
@@ -162,7 +162,9 @@ def run_episode(sim, agent, conn, f, pair, which, shared, nodes, t0, frames_path
         da, db = seg_dist(p, branches["a"]), seg_dist(p, branches["b"])
         best = "a" if da <= db else "b"
         rv = hdist(p, v)
-        if rv >= commit[best] and min(da, db) < min(REACH, d_sh) or (rv == float("inf") and min(da, db) < REACH):
+        left_shared = reached_v is not None or d_sh > 0.5      # 尚在 v 之前的共同路段上时不判定
+        if left_shared and (rv >= commit[best] and min(da, db) < min(REACH, d_sh)
+                            or rv == float("inf") and min(da, db) < REACH):
             entered = best
             break
         if conn is not None:
