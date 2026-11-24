@@ -56,6 +56,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--split", default="val_unseen")
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--sample", type=int, default=0, help="均匀随机抽取 N 个配对（训练后快速对比用）")
+    ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--kl-steps", type=int, default=4)
     ap.add_argument("--delta", type=int, default=5)
     ap.add_argument("--out", default="")
@@ -71,6 +73,10 @@ def main():
     pairs = [json.loads(l) for l in open(PAIRS / f"{a.split}.jsonl")]
     pairs = [p for p in pairs if p["pair_id"] in forks]
     pairs.sort(key=lambda p: (forks[p["pair_id"]]["frames"], p["pair_id"]))
+    if a.sample:
+        import random
+        keep = set(random.Random(a.seed).sample([p["pair_id"] for p in pairs], a.sample))
+        pairs = [p for p in pairs if p["pair_id"] in keep]
     if a.limit:
         pairs = pairs[: a.limit]
 

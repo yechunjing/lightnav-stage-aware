@@ -43,7 +43,7 @@ def main():
     tok = bundle.tokenizer
     allowed = M.allowed_ids(engine)
     decoder = TrackingAgent(engine, num_history_frames=int(bundle.num_history_frames),
-                            rvq_bundle=load_rvq_bundle(str(ACTION_TOKENIZER)))
+                            rvq_bundle=load_rvq_bundle(ACTION_TOKENIZER, 10, num_frames=0, load_cluster_ids=False))
 
     listener = wire.listen(a.port)
     print(f"[policy_server] ready on {a.port}", flush=True)

@@ -67,8 +67,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("path")
     ap.add_argument("--exclude-whole", action="store_true", help="去掉 S_B 为 B 整条指令的样本")
+    ap.add_argument("--pairs-from", default="", help="只统计与该文件共有的配对（基座与训练后模型对比用）")
     a = ap.parse_args()
     rows = [json.loads(l) for l in open(a.path)]
+    if a.pairs_from:
+        keep = {json.loads(l)["pair_id"] for l in open(a.pairs_from)}
+        rows = [r for r in rows if r["pair_id"] in keep]
     if a.exclude_whole:
         rows = [r for r in rows if not r["suffix_b_whole"]]
     print(f"{len(rows)} pairs, {len({r['fork_id'] for r in rows})} forks")
