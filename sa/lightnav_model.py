@@ -1,0 +1,149 @@
+"""LightNav-0 推理封装：构造与评测完全一致的输入、贪婪解码、teacher-forced 打分。
+
+输入构造严格复用 LightNav-0 自身的代码路径，不另写一套：
+  - 帧预处理：lightnav.inference.frame_preprocessing.rgb_frame_to_model_tensor
+  - 样本：    lightnav.inference.samples.build_vln_traj_sample（SlowFast 分层 + 提示模板）
+  - 张量化：  bundle.data_processor.process_sample
+因此只要帧序列与指令相同，这里得到的输入与 Habitat 闭环评测时送入模型的输入相同。
+
+一次决策步的输出为 5 个 token：<apos_*><opos_*><act_l0_*><act_l1_*><act_l2_*>。
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+import numpy as np
+import torch
+
+from sa.paths import CKPT
+
+ACTION_RE = re.compile(r"<(apos|opos|act_l0|act_l1|act_l2)_(\d+)>")
+SLOTS = ("apos", "opos", "act_l0", "act_l1", "act_l2")
+
+
+def load_engine(backend: str = "hf", **overrides):
+    from lightnav.inference.config import InferenceConfig
+    from lightnav.inference.engine import build_engine
+
+    cfg = InferenceConfig(model_path=str(CKPT), backend=backend, **overrides)
+    engine, bundle = build_engine(cfg, task_type="vlnce")
+    return engine, bundle
+
+
+def parse_action(text: str) -> dict[str, int] | None:
+    """'<apos_1136><opos_0><act_l0_136>...' → {'apos': 1136, ...}；格式不完整返回 None。"""
+    found = dict((k, int(v)) for k, v in ACTION_RE.findall(text))
+    return found if all(s in found for s in SLOTS) else None
+
+
+def action_text(a: dict[str, int]) -> str:
+    return "".join(f"<{s}_{a[s]}>" for s in SLOTS)
+
+
+def frames_to_tensor(frames: list[np.ndarray], bundle) -> torch.Tensor:
+    from lightnav.inference.frame_preprocessing import rgb_frame_to_model_tensor
+
+    size = tuple(int(v) for v in bundle.video_size)
+    return torch.stack([rgb_frame_to_model_tensor(f, size) for f in frames])
+
+
+def build_sample(video: torch.Tensor, instruction: str, bundle, answer: str | None = None) -> dict:
+    """video：截至当前决策步的全部历史帧（第 i 帧在下标 i），与 NavigationPolicy 的 SlowFast 缓冲一致。"""
+    from lightnav.inference.samples import build_vln_traj_sample
+
+    sample = build_vln_traj_sample(video, instruction, list(range(int(video.shape[0]))), bundle)
+    if answer is not None:
+        sample["conversations"][1]["value"] = answer
+    return sample
+
+
+# ---------------------------------------------------------------- 贪婪解码
+def greedy(engine, video: torch.Tensor, instruction: str) -> str:
+    engine.reset_episode_state()            # 关闭跨样本 ViT 缓存的影响
+    sample = build_sample(video, instruction, engine.bundle)
+    sample.pop("_allow_vit_cache", None)
+    text, _ = engine.generate(sample)
+    return text
+
+
+# ---------------------------------------------------------------- teacher-forced 打分（仅 hf 后端）
+@dataclass
+class Scored:
+    token_logprobs: list[float]          # 5 个动作 token 各自的 log p
+    argmax_tokens: list[int]             # 各位置 teacher-forced 下的 argmax token id
+    target_tokens: list[int]
+    logprobs_full: torch.Tensor | None   # (5, V) float32，需要时返回（用于 KL）
+
+
+def _forward_inputs(engine, sample: dict) -> tuple[dict, torch.Tensor]:
+    bundle = engine.bundle
+    inputs = bundle.data_processor.process_sample(sample, add_generation_prompt=False)
+    labels = inputs["labels"]
+    dev = bundle.device
+    fwd = {}
+    for k, v in inputs.items():
+        if k in ("labels", "motion_sample_mask", "episode_index", "frame_index", "raw_action_text",
+                 "dataset_name"):
+            continue
+        if k == "position_ids":
+            # 数据处理器用 get_rope_index 算出的 3D M-RoPE 位置（训练时所用）：(3, L) → (3, 1, L)。
+            # 注意：transformers 5.8 的 generate 在缺少 mm_token_type_ids 时会退化为 1D 文本位置，
+            # 因此这里不依赖模型内部自动计算，而是显式传入。
+            fwd[k] = v.to(bundle.device).unsqueeze(1) if v.dim() == 2 else v.to(bundle.device)
+            continue
+        if isinstance(v, torch.Tensor):
+            v = v.to(dev, dtype=torch.bfloat16) if v.dtype.is_floating_point else v.to(dev)
+            if k in ("input_ids", "attention_mask", "image_mask", "video_mask"):
+                v = v.unsqueeze(0)
+            elif k == "pixel_values_videos" and v.dim() == 2:
+                v = v.unsqueeze(0)
+        fwd[k] = v
+    # 与 _generate_hf 相同：post-ViT 池化参数通过属性传给模型，position_ids 交给模型自行计算
+    original_grid = fwd.pop("_original_video_grid_thw", None)
+    pool_factors = fwd.pop("_post_vit_pool_factors", None)
+    fwd.pop("_post_vit_pool_spatial", None)
+    target = getattr(bundle.model, "_post_vit_target", None)
+    if target is not None and original_grid is not None:
+        target._post_vit_original_grid = original_grid
+        target._post_vit_pool_factors = pool_factors
+    return fwd, labels
+
+
+@torch.no_grad()
+def score(engine, video: torch.Tensor, instruction: str, answer: str, keep_full: bool = False) -> Scored:
+    """计算 answer（5 个动作 token）在 (instruction, video) 条件下的逐 token 对数概率。"""
+    assert engine.backend == "hf", "teacher-forced 打分需要 hf 后端"
+    sample = build_sample(video, instruction, engine.bundle, answer=answer)
+    fwd, labels = _forward_inputs(engine, sample)
+    out = engine.bundle.model(**fwd)
+    logits = out.logits[0].float()                       # (L, V)
+    ans = (labels != -100).nonzero(as_tuple=False).flatten().tolist()
+    pos = ans[:5]                                         # 前 5 个答案 token = 动作 token（其后为 <|im_end|>）
+    tgt = [int(labels[p]) for p in pos]
+    lp = torch.log_softmax(logits[[p - 1 for p in pos]], dim=-1)   # 位置 p 的 token 由 p-1 处 logits 预测
+    tok_lp = [float(lp[i, t]) for i, t in enumerate(tgt)]
+    am = lp.argmax(-1).tolist()
+    return Scored(tok_lp, am, tgt, lp.cpu() if keep_full else None)
+
+
+@torch.no_grad()
+def greedy_tf(engine, video: torch.Tensor, instruction: str) -> dict[str, int]:
+    """基于显式 3D 位置的逐 token 贪婪解码（5 次前向）。
+
+    因果模型中第 k 个位置的预测只依赖其前面的 token，所以每次把已解码部分接上占位 token，
+    读取第 k 个位置的 argmax 即可。
+    """
+    tok = engine.bundle.tokenizer
+    decoded: list[int] = []
+    filler = {"apos": "<apos_0>", "opos": "<opos_0>", "act_l0": "<act_l0_0>",
+              "act_l1": "<act_l1_0>", "act_l2": "<act_l2_0>"}
+    for k, slot in enumerate(SLOTS):
+        ans = tok.decode(decoded) + "".join(filler[s] for s in SLOTS[k:])
+        sample = build_sample(video, instruction, engine.bundle, answer=ans)
+        fwd, labels = _forward_inputs(engine, sample)
+        logits = engine.bundle.model(**fwd).logits[0]
+        pos = (labels != -100).nonzero(as_tuple=False).flatten().tolist()[k]
+        decoded.append(int(logits[pos - 1].argmax()))
+    return parse_action(tok.decode(decoded)) or {}
