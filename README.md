@@ -9,10 +9,19 @@ sa/                    库代码
   paths.py             所有路径
   routes.py            R2R-CE 路线读取、分岔匹配（构建流程 ①、③ 的夹角筛选）
   fgr2r.py             FGR2R 前缀/后缀切分并映射回原文（构建流程 ②）
-  lightnav_model.py    LightNav-0 输入构造、贪婪解码、teacher-forced 打分
+  lightnav_model.py    LightNav-0 输入构造、贪婪解码、teacher-forced 打分（含 KV 缓存版）
+  rvq.py               轨迹码本编码 / 解码（参考轨迹 → 3 个 <act_l*> token），只依赖 numpy
+  expert.py            沿参考折线行驶的专家、自我坐标变换、apos / opos 标签
+  habitat_utils.py     habitat_sim 渲染、导航网格测地线（只在 habitat 环境导入）
 scripts/
   build_pairs.py       生成指令级配对样本 → outputs/pairs/<split>.jsonl
   check_backends.py    HF 与 vLLM 两个后端的一致性检查
+  check_render.py      habitat_sim 直接渲染与评测录像是否一致
+  gen_forks.py         阶段 1：每个分岔的导航历史帧与逐步参考动作 → outputs/forks/<split>/
+  viz_fork.py          画一个分岔：俯视图 + t_f 处画面与两条参考轨迹
+  check_cached.py      KV 缓存打分与整段前向是否一致
+  diagnose.py          阶段 2：t_f 处开环诊断 + 共同阶段 KL → outputs/diag/<split>.jsonl
+  diag_summary.py      汇总诊断指标
 run_lightnav.sh        在 lightnav 推理环境中运行脚本（设好 PYTHONPATH 与 NVIDIA 库路径）
 outputs/               生成物（不入 git）
 ```
@@ -49,3 +58,29 @@ outputs/               生成物（不入 git）
 而 LightNav 的 HF 路径恰好丢掉了数据处理器给出的 `position_ids`。显式传入数据处理器用 `get_rope_index`
 算出的 3D 位置（训练时所用）后，剩余 12 步差异全部是 bf16 下的并列或相差一个量化单位（0.0625/0.125），
 teacher-forced argmax 与 vLLM 的逐 token 一致率为 95–100%。**训练与打分都必须走 `lightnav_model._forward_inputs`。**
+
+**渲染等价**（`check_render.py`）：在 episode 664 记录的位姿上用 habitat_sim 直接渲染（480×270，HFOV 120°，相机高 0.88 m），
+与评测时录下的画面 PSNR ≈ 38 dB，高于一次 JPEG(q=90) 压缩本身的 36.5 dB，差异只来自录像的 JPEG 压缩。
+
+**专家标定**（`expert.py`，以 episode 664 的模型实际输出为准）：前进 0.15 m/步，行进中转角 ≤ 20°/步，
+航向偏差 > 60° 时原地转 30°/步，纯追踪前视 0.6 m，位置经导航网格 `try_step` 滑动约束。
+从模型实际位姿出发，专家 10 步轨迹与模型输出航点的 ADE 中位数 5.6 cm。
+apos 标签取参考路线前方 2.8 m 内最远的**可见**点（按深度图判断遮挡），与模型 apos 相差 ≤ 1 格的比例 76.6%
+（不考虑遮挡时 60.6%：拐角后的路线点会投影到墙上）。opos 标签为 episode 终点的投影（深度遮挡判断，不可见为 0）。
+
+**分岔样本**（`gen_forks.py`，val-unseen）：1,089 个有向分岔（2 个两条参考轨迹始终不分离，舍弃），
+覆盖 5,391 / 5,403 个指令级配对；272 条路线 A 共 11,568 帧（1.5 GB）。t_f 中位数 35 步，
+t_f 在到达分岔节点 v 之前中位 8 步（约 1.2 m，10 步航点的视野为 1.5 m）；t_f 处 100% 的配对轨迹 token 不同。
+
+**共同阶段的定义**：Δ = 5 时，t < t_f − Δ 内两条参考轨迹相距 > 5 cm 的分岔仅 4.4%，轨迹 token 99% 相同；
+但 apos 看前方 2.8 m，比轨迹更早进入不同分支（中位在 t_f 前 9 步就不同）。诊断与训练中共同阶段取
+T_s = {t < min(t_f − Δ, t_same)}，t_same 为两条分支参考动作首次不同的决策步（中位 |T_s| = 26 步，6.3% 的分岔为空）。
+报告 2.2.2 节 T_s = {t < t_f − Δ} 的表述需要相应补充。
+
+**KV 缓存打分**（`check_cached.py`）：与整段前向的逐 token log p 在 bf16 误差内一致（≤ 0.14），贪婪解码完全相同；
+一次提示编码 0.13–0.25 s。
+
+**待定的度量问题**：t_f 处参考动作的逐 token 精确似然普遍很低（l0 约 −4.5，l1/l2 可到 −13；apos 偏 3 格即 −11），
+主要反映专家标签与模型自身众数的细粒度差异。d̄ 中这部分在两条指令间相减抵消，但 Both+ 要求 Δ_A、Δ_B 各自为正，
+会受标签偏差影响。`diag_summary.py` 同时给出报告口径（exact4）、粗粒度口径（apos ±1 格邻域 + l0）
+与贪婪解码轨迹的分支判断，待全量结果出来后决定采用哪种。

@@ -147,3 +147,89 @@ def greedy_tf(engine, video: torch.Tensor, instruction: str) -> dict[str, int]:
         pos = (labels != -100).nonzero(as_tuple=False).flatten().tolist()[k]
         decoded.append(int(logits[pos - 1].argmax()))
     return parse_action(tok.decode(decoded)) or {}
+
+
+# ---------------------------------------------------------------- 带 KV 缓存的打分与解码（诊断用）
+# 一个决策步的提示（视频历史 + 指令）很长，而候选答案只有 5 个 token。先对提示做一次前向并缓存 KV，
+# 再在缓存上续写不同的候选答案或做贪婪解码，避免为每个候选重复编码整段视频。
+# 位置编码沿用数据处理器给出的 3D M-RoPE 位置（答案 token 的位置与 token 内容无关）。
+FILLER = "<apos_0><opos_0><act_l0_0><act_l1_0><act_l2_0>"
+_SEQ_KEYS = ("input_ids", "attention_mask", "image_mask", "video_mask", "mm_token_type_ids")
+
+
+@dataclass
+class PromptState:
+    cache: object                 # transformers DynamicCache，长度 = p0
+    last_logits: torch.Tensor     # (V,) 提示最后一个位置的 logits（预测第 1 个答案 token）
+    ans_pos: torch.Tensor         # (3, 1, 5) 答案 token 的 3D 位置
+    p0: int                       # 第 1 个答案 token 在序列中的下标
+    n_prompt: int
+
+
+@torch.no_grad()
+def encode_prompt(engine, video: torch.Tensor, instruction: str) -> PromptState:
+    sample = build_sample(video, instruction, engine.bundle, answer=FILLER)
+    fwd, labels = _forward_inputs(engine, sample)
+    pos = (labels != -100).nonzero(as_tuple=False).flatten().tolist()[:5]
+    p0 = pos[0]
+    assert pos == list(range(p0, p0 + 5)), pos
+    pf = {}
+    for k, v in fwd.items():
+        if k in _SEQ_KEYS and isinstance(v, torch.Tensor) and v.dim() >= 2 and v.shape[-1] == fwd["input_ids"].shape[-1]:
+            v = v[..., :p0]
+        elif k == "position_ids":
+            v = v[..., :p0]
+        pf[k] = v
+    out = engine.bundle.model(**pf, use_cache=True)
+    return PromptState(out.past_key_values, out.logits[0, -1].float(), fwd["position_ids"][..., p0:p0 + 5], p0, p0)
+
+
+@torch.no_grad()
+def _extend(engine, st: PromptState, tokens: list[int], start: int) -> torch.Tensor:
+    """在缓存（当前长度 p0+start）上追加 tokens，返回各位置的 logits (n, V)。"""
+    dev = engine.bundle.device
+    n = len(tokens)
+    out = engine.bundle.model(
+        input_ids=torch.tensor([tokens], device=dev),
+        attention_mask=torch.ones(1, st.p0 + start + n, dtype=torch.long, device=dev),
+        position_ids=st.ans_pos[..., start:start + n],
+        past_key_values=st.cache, use_cache=True)
+    return out.logits[0].float()
+
+
+@torch.no_grad()
+def continue_logprobs(engine, st: PromptState, tokens: list[int], keep_full: bool = False):
+    """答案 tokens（≤5 个）在提示条件下的逐 token log p；keep_full 时同时返回 (n, V) 的完整 log 分布。"""
+    rows = [st.last_logits[None]]
+    if len(tokens) > 1:
+        rows.append(_extend(engine, st, tokens[:-1], 0))
+        st.cache.crop(st.p0)
+    lp = torch.log_softmax(torch.cat(rows), dim=-1)
+    tok_lp = [float(lp[i, t]) for i, t in enumerate(tokens)]
+    return tok_lp, (lp if keep_full else None)
+
+
+@torch.no_grad()
+def greedy_cached(engine, st: PromptState, allowed: torch.Tensor | None = None) -> list[int]:
+    """在缓存上逐 token 贪婪解码 5 个动作 token；allowed 为评测时使用的动作 token 白名单。"""
+    logits = st.last_logits
+    out = []
+    for k in range(5):
+        if allowed is not None:
+            masked = torch.full_like(logits, float("-inf"))
+            masked[allowed] = logits[allowed]
+            logits = masked
+        t = int(logits.argmax())
+        out.append(t)
+        if k < 4:
+            logits = _extend(engine, st, [t], k)[-1]
+    st.cache.crop(st.p0)
+    return out
+
+
+def allowed_ids(engine) -> torch.Tensor:
+    return torch.tensor(engine._get_traj_allowed_token_ids(), device=engine.bundle.device)
+
+
+def action_token_ids(tok, a: dict[str, int]) -> list[int]:
+    return [int(tok.convert_tokens_to_ids(f"<{s}_{a[s]}>")) for s in SLOTS]
