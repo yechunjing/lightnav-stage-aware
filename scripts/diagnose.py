@@ -61,6 +61,7 @@ def main():
     ap.add_argument("--kl-steps", type=int, default=4)
     ap.add_argument("--delta", type=int, default=5)
     ap.add_argument("--out", default="")
+    ap.add_argument("--shard", default="", help="i/n：只跑第 i 个连续分片（多卡并行）")
     ap.add_argument("--lora", default="", help="训练得到的 LoRA 权重（outputs/train/<tag>/lora_*.pt）")
     a = ap.parse_args()
 
@@ -79,8 +80,11 @@ def main():
         pairs = [p for p in pairs if p["pair_id"] in keep]
     if a.limit:
         pairs = pairs[: a.limit]
+    from sa import shard as SH
+    pairs = SH.take(pairs, a.shard)
 
     out_path = Path(a.out) if a.out else OUT / "diag" / f"{a.split}.jsonl"
+    out_path = out_path.with_name(out_path.stem + SH.suffix(a.shard) + out_path.suffix)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     done = set()
     if out_path.exists():

@@ -66,7 +66,7 @@ def main():
 
     out = OUT / "train" / a.tag
     out.mkdir(parents=True, exist_ok=True)
-    json.dump(vars(a), open(out / "args.json", "w"), indent=1)
+    json.dump({**vars(a), "dtype": M.DTYPE_NAME}, open(out / "args.json", "w"), indent=1)
     torch.manual_seed(a.seed)
 
     data = ForkSet(a.split, delta=a.delta, max_tf=a.max_tf, seed=a.seed, variant=a.variant, fork_step=a.fork_step)
@@ -79,6 +79,8 @@ def main():
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.train()
     opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=0.0)
+    # fp16（V100）下激活梯度可能下溢，用动态损失缩放；bf16 / fp32 下 scaler 不起作用
+    scaler = torch.amp.GradScaler("cuda", enabled=M.DTYPE == torch.float16)
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda i: min(1.0, (i + 1) / a.warmup) * 0.5 * (1 + math.cos(math.pi * min(i, a.iters) / a.iters)))
     dev = bundle.device
@@ -131,7 +133,7 @@ def main():
                         d = g_c.mean() - g_terms(lp_w, tok_w, ans_w).mean()
                         loss = loss + a.w_branch * F.softplus(a.margin - d)
                         add(f"delta_{side}", d.item())
-                    (loss / a.accum).backward()
+                    scaler.scale(loss / a.accum).backward()
 
             # ---- 共同阶段
             if s.t_s is not None and (a.w_shared > 0 or a.w_anchor > 0):
@@ -154,15 +156,19 @@ def main():
                     loss = loss + a.w_shared * sym
                     add("shared_kl", sym.item())
                 if torch.is_tensor(loss):
-                    (loss / a.accum).backward()
+                    scaler.scale(loss / a.accum).backward()
             add("t_f", s.t_f)
             add("t_w_minus_tf", s.t_w - s.t_f)
 
+        scaler.unscale_(opt)
         gn = torch.nn.utils.clip_grad_norm_(params, 1.0)
-        opt.step()
+        scaler.step(opt)
+        scaler.update()
         sched.step()
         opt.zero_grad(set_to_none=True)
         add("grad_norm", gn.item())
+        if scaler.is_enabled():
+            add("loss_scale", scaler.get_scale())
 
         if (it + 1) % a.log_every == 0:
             row = {"iter": it + 1, "lr": sched.get_last_lr()[0], "sec_per_iter": (time.time() - t0) / a.log_every,

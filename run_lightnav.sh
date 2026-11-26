@@ -4,7 +4,8 @@
 #   ./run_lightnav.sh scripts/check_backends.py --backend hf
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-ENV=/home/ubuntu/miniforge3/envs/lightnav
+# 其他机器（如 V100 服务器）用环境变量 LIGHTNAV_ENV 指定 conda 环境路径
+ENV=${LIGHTNAV_ENV:-/home/ubuntu/miniforge3/envs/lightnav}
 NV=$(echo "$ENV"/lib/python*/site-packages/nvidia/*/lib 2>/dev/null | tr ' ' ':')
 export LD_LIBRARY_PATH="${NV}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PYTHONPATH="$HERE/../LightNav-0/src:$HERE${PYTHONPATH:+:$PYTHONPATH}"

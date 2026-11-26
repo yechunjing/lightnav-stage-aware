@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 
@@ -18,6 +19,12 @@ import numpy as np
 import torch
 
 from sa.paths import CKPT
+
+# 计算精度：环境变量 SA_DTYPE = bf16（默认，与 LightNav-0 训练 / 评测一致）| fp16（V100 上唯一能用张量核心的精度）| fp32。
+# LightNav-0 以 bf16 加载模型；非 bf16 时在加载后整体转换，输入张量也按此精度传入。
+DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
+DTYPE_NAME = os.environ.get("SA_DTYPE", "bf16")
+DTYPE = DTYPES[DTYPE_NAME]
 
 ACTION_RE = re.compile(r"<(apos|opos|act_l0|act_l1|act_l2)_(\d+)>")
 SLOTS = ("apos", "opos", "act_l0", "act_l1", "act_l2")
@@ -29,6 +36,9 @@ def load_engine(backend: str = "hf", **overrides):
 
     cfg = InferenceConfig(model_path=str(CKPT), backend=backend, **overrides)
     engine, bundle = build_engine(cfg, task_type="vlnce")
+    if backend == "hf" and DTYPE != torch.bfloat16:
+        bundle.model.to(DTYPE)
+        print(f"[stage_aware] model cast to {DTYPE_NAME}", flush=True)
     return engine, bundle
 
 
@@ -94,7 +104,7 @@ def _forward_inputs(engine, sample: dict) -> tuple[dict, torch.Tensor]:
             fwd[k] = v.to(bundle.device).unsqueeze(1) if v.dim() == 2 else v.to(bundle.device)
             continue
         if isinstance(v, torch.Tensor):
-            v = v.to(dev, dtype=torch.bfloat16) if v.dtype.is_floating_point else v.to(dev)
+            v = v.to(dev, dtype=DTYPE) if v.dtype.is_floating_point else v.to(dev)
             if k in ("input_ids", "attention_mask", "image_mask", "video_mask"):
                 v = v.unsqueeze(0)
             elif k == "pixel_values_videos" and v.dim() == 2:

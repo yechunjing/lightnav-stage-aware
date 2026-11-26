@@ -36,6 +36,7 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--lora", default="")
     ap.add_argument("--tag", required=True)
+    ap.add_argument("--shard", default="", help="i/n：只跑第 i 个连续分片（多卡并行）")
     a = ap.parse_args()
 
     root = OUT / "forks" / f"{a.split}_neutral"
@@ -49,7 +50,9 @@ def main():
     keep = set(random.Random(a.seed).sample([p["pair_id"] for p in pairs], min(a.sample, len(pairs))))
     pairs = sorted([p for p in pairs if p["pair_id"] in keep], key=lambda p: (forks[p["pair_id"]]["frames"], p["pair_id"]))
 
-    out_path = OUT / "diag" / f"window_{a.tag}.jsonl"
+    from sa import shard as SH
+    pairs = SH.take(pairs, a.shard)
+    out_path = OUT / "diag" / f"window_{a.tag}{SH.suffix(a.shard)}.jsonl"
     done = {json.loads(l)["pair_id"] for l in open(out_path)} if out_path.exists() else set()
     todo = [p for p in pairs if p["pair_id"] not in done]
     print(f"{len(pairs)} sampled pairs, {len(done)} done, {len(todo)} to go", flush=True)

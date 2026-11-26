@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# 在 V100 服务器上搭建与本机等价的实验环境。逐段执行（每段都可单独重跑），不要整段盲跑。
+#
+# 目录布局（sa/paths.py 按相对路径查找，必须保持）：
+#   <ROOT>/LightNav-0/            官方代码 + data/ + checkpoints/
+#   <ROOT>/stage_aware/           本仓库
+#
+# 需要的数据（共约 15.4 GB，不经过 git）：
+#   LightNav-0/checkpoints/LightNav-0                    9.1 GB   Hugging Face 下载（见第 2 段）
+#   LightNav-0/data/scene_datasets/mp3d/*/{*.glb,*.navmesh}  6.0 GB   只需这两类文件（MP3D 协议禁止公开再分发，只能机器间直接拷贝）
+#   LightNav-0/data/datasets/R2R_VLNCE_v1-3_preprocessed   251 MB
+#   LightNav-0/data/datasets/FGR2R                          15 MB
+set -euo pipefail
+ROOT=${ROOT:-$HOME/stage_aware_ws}
+step="${1:-help}"
+
+case $step in
+code)       # 1. 代码
+  mkdir -p "$ROOT" && cd "$ROOT"
+  [ -d LightNav-0 ] || git clone https://github.com/lightorigins/LightNav-0.git
+  [ -d stage_aware ] || git clone "${STAGE_AWARE_REMOTE:?设置 STAGE_AWARE_REMOTE 为 stage_aware 的 git 地址}" stage_aware
+  ;;
+ckpt)       # 2. 模型权重
+  cd "$ROOT/LightNav-0"
+  hf download LightOriginsHQ/LightNav-0 --local-dir checkpoints/LightNav-0
+  ;;
+data)       # 3. 数据：从本机直接拷贝（在 V100 上执行；SRC=user@本机地址）
+  : "${SRC:?设置 SRC=user@host（本机）}"
+  R=/home/ubuntu/z_move/zhongqi/zhongqi_chunjing/LightNav-0/data
+  mkdir -p "$ROOT/LightNav-0/data/datasets" "$ROOT/LightNav-0/data/scene_datasets/mp3d"
+  rsync -a --info=progress2 "$SRC:$R/datasets/R2R_VLNCE_v1-3_preprocessed" "$SRC:$R/datasets/FGR2R" "$ROOT/LightNav-0/data/datasets/"
+  rsync -a --info=progress2 --include='*/' --include='*.glb' --include='*.navmesh' --exclude='*' \
+    "$SRC:$R/scene_datasets/mp3d/" "$ROOT/LightNav-0/data/scene_datasets/mp3d/"
+  # 已有的诊断 / 闭环结果（约 40 MB；check_dtype 与三方对比要用基座的 bf16 结果作参照）
+  S=/home/ubuntu/z_move/zhongqi/zhongqi_chunjing/stage_aware/outputs
+  mkdir -p "$ROOT/stage_aware/outputs"
+  rsync -a "$SRC:$S/diag" "$SRC:$S/closed_loop" "$ROOT/stage_aware/outputs/"
+  ;;
+env_lightnav)   # 4. 推理 / 训练环境（Python 3.11；与本机相同的 torch 2.10.0 / transformers 5.8.0，
+                #    PyPI 的 torch 2.10.0 已包含 V100 的 sm_70；V100 不需要 vLLM，不装）
+  conda create -y -n lightnav python=3.11
+  conda run -n lightnav pip install "torch==2.10.0" "torchvision==0.25.0"
+  conda run -n lightnav pip install -e "$ROOT/LightNav-0[video]"
+  conda run -n lightnav pip install "transformers==5.8.0"
+  echo "之后运行 stage_aware 脚本前： export LIGHTNAV_ENV=\$(conda info --base)/envs/lightnav"
+  ;;
+env_habitat)    # 5. Habitat 环境（与 LightNav-0 官方步骤相同）
+  cd "$ROOT/LightNav-0"
+  conda env create -f habitat_server/environment.yml
+  conda run -n habitat pip install --no-deps "habitat-lab==0.3.20231024"
+  conda run -n habitat pip install --force-reinstall "numpy>=1.20,<1.24"
+  conda run -n habitat pip install -e habitat_server matplotlib
+  echo "之后： export HABITAT_PY=\$(conda info --base)/envs/habitat/bin/python"
+  ;;
+regen)      # 6. 重新生成配对与分岔样本（确定性，结果应与本机一致；约 1 小时）
+  cd "$ROOT/stage_aware"
+  for s in val_unseen train; do
+    python3 scripts/build_pairs.py --split $s
+    "$HABITAT_PY" scripts/gen_forks.py --split $s
+  done
+  "$HABITAT_PY" scripts/gen_neutral.py --split val_unseen
+  "$HABITAT_PY" scripts/gen_neutral.py --split train --all-steps
+  ;;
+check)      # 7. 可行性检查：渲染等价、fp16 数值、速度（单卡即可）
+  cd "$ROOT/stage_aware"
+  "$HABITAT_PY" scripts/check_render.py || true   # 需要 episode 664 的评测录像；没有就跳过
+  SA_DTYPE=fp16 CUDA_VISIBLE_DEVICES=0 ./run_lightnav.sh scripts/check_dtype.py --n 100
+  ;;
+*)
+  sed -n 2,13p "$0"; echo "用法: ROOT=... bash scripts/setup_v100.sh {code|ckpt|data|env_lightnav|env_habitat|regen|check}"
+  ;;
+esac

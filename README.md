@@ -85,3 +85,15 @@ T_s = {t < min(t_f − Δ, t_same)}，t_same 为两条分支参考动作首次�
 主要反映专家标签与模型自身众数的细粒度差异。d̄ 中这部分在两条指令间相减抵消，但 Both+ 要求 Δ_A、Δ_B 各自为正，
 会受标签偏差影响。`diag_summary.py` 同时给出报告口径（exact4）、粗粒度口径（apos ±1 格邻域 + l0）
 与贪婪解码轨迹的分支判断，待全量结果出来后决定采用哪种。
+
+## 在 V100 服务器上运行
+
+V100 没有 bf16 硬件支持，快的路径只有 fp16。所有模型调用都按环境变量 `SA_DTYPE`（`bf16` 默认 | `fp16` | `fp32`）选择精度：
+LightNav-0 仍以 bf16 加载，加载后整体转换；训练在 fp16 下自动启用动态损失缩放。换精度后，基座也要在同一精度下重测，
+不能直接与本机 bf16 的数值对比。`scripts/check_dtype.py` 检查 fp16 是否溢出、与 bf16 结果的一致率。
+
+- 环境与数据：`scripts/setup_v100.sh {code|ckpt|data|env_lightnav|env_habitat|regen|check}`（逐段执行）。
+  只需 MP3D 的 `.glb` 与 `.navmesh`（6 GB），权重从 Hugging Face 下载；MP3D 协议禁止公开再分发，只能机器间直接拷贝。
+- 环境路径：`LIGHTNAV_ENV`（lightnav conda 环境）、`HABITAT_PY`（habitat 环境的 python）。
+- 多卡：训练不分片，每组配置占一张卡并行；诊断与闭环用 `scripts/multi_gpu.sh {closed_loop|window|diag} <tag> [lora]`
+  按连续分片拆到 `GPUS` 指定的卡上，跑完自动合并。

@@ -205,12 +205,15 @@ def main():
     ap.add_argument("--delta", type=int, default=5)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--tag", default="")
+    ap.add_argument("--shard", default="", help="i/n：只跑第 i 个连续分片（多卡并行，每片配一个 policy_server）")
     a = ap.parse_args()
 
     cases = select_cases(a.split)
     if a.limit:
         cases = cases[: a.limit]
-    out = OUT / "closed_loop" / f"{a.split}_{a.tag or a.policy}.jsonl"
+    from sa import shard as SH
+    cases = SH.take(cases, a.shard)
+    out = OUT / "closed_loop" / f"{a.split}_{a.tag or a.policy}{SH.suffix(a.shard)}.jsonl"
     out.parent.mkdir(parents=True, exist_ok=True)
     done = {json.loads(l)["fork_id"] for l in open(out)} if out.exists() else set()
     print(f"{len(cases)} cases, {len(done)} done", flush=True)
