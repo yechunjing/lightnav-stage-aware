@@ -3,7 +3,7 @@
   ./run_lightnav.sh scripts/train.py --tag full --w-sft 1 --w-branch 1 --w-shared 0.2 --w-anchor 1
 
 每次迭代取一个有向分岔与一组指令对 (I_A, I_B)：
-  分岔时刻 t_f（共享导航历史 H_{t_f}）：
+  分岔监督步 t_w（--fork-step tf：t_w = t_f；window：t_w ~ U[t_f, t_v]，配合 --variant _neutral 的中性历史）：
     L_sft    = 两条指令下各自正确参考动作的逐 token 交叉熵（5 个 token）
     L_branch = softplus(m − Δ_A) + softplus(m − Δ_B)，Δ 为 G 的长度归一化对数似然差
     --g-tokens exact4：G = apos + 3 个轨迹 token 的精确 token（报告定义）
@@ -55,6 +55,9 @@ def main():
     ap.add_argument("--margin", type=float, default=1.0)
     ap.add_argument("--g-tokens", choices=["exact4", "coarse"], default="exact4")
     ap.add_argument("--delta", type=int, default=5)
+    ap.add_argument("--variant", default="", help='""：沿 A 的历史；"_neutral"：中性历史')
+    ap.add_argument("--fork-step", choices=["tf", "window"], default="tf",
+                    help="分岔监督位置：只在 t_f（第 1 版）或 [t_f, t_v] 窗口内随机一步（第 2 版）")
     ap.add_argument("--max-tf", type=int, default=120, help="跳过 t_f 过大的样本（显存）")
     ap.add_argument("--save-every", type=int, default=500)
     ap.add_argument("--log-every", type=int, default=10)
@@ -66,7 +69,7 @@ def main():
     json.dump(vars(a), open(out / "args.json", "w"), indent=1)
     torch.manual_seed(a.seed)
 
-    data = ForkSet(a.split, delta=a.delta, max_tf=a.max_tf, seed=a.seed)
+    data = ForkSet(a.split, delta=a.delta, max_tf=a.max_tf, seed=a.seed, variant=a.variant, fork_step=a.fork_step)
     engine, bundle = M.load_engine("hf")
     model = bundle.model
     names = L.add_lora(model, r=a.rank, alpha=a.alpha, dropout=a.dropout)
@@ -108,13 +111,13 @@ def main():
         for _ in range(a.accum):
             s = data.sample()
             f, p = s.fork, s.pair
-            hi = max(s.t_f, s.t_s or 0)
+            hi = max(s.t_w, s.t_s or 0)
             video_all = M.frames_to_tensor(list(data.frames(s.frames)[: hi + 1]), bundle)
-            st = f["steps"][s.t_f]
+            st = f["steps"][s.t_w]
 
             # ---- 分岔时刻：两条指令各自一侧，分别反传以控制显存
             if a.w_sft > 0 or a.w_branch > 0:
-                video = video_all[: s.t_f + 1]
+                video = video_all[: s.t_w + 1]
                 for side, instr, opos in (("a", p["instr_a"], st["opos_a"]), ("b", p["instr_b"], st["opos_b"])):
                     other = "b" if side == "a" else "a"
                     ans_c, ans_w = answer(st, side, opos), answer(st, other, opos)
@@ -153,6 +156,7 @@ def main():
                 if torch.is_tensor(loss):
                     (loss / a.accum).backward()
             add("t_f", s.t_f)
+            add("t_w_minus_tf", s.t_w - s.t_f)
 
         gn = torch.nn.utils.clip_grad_norm_(params, 1.0)
         opt.step()

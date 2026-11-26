@@ -37,6 +37,8 @@ MAX_STEPS = 600
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--split", default="val_unseen")
+    ap.add_argument("--all-steps", action="store_true",
+                    help="保存第 0 步起的全部标签（训练用：共同阶段一致性也取自同一套历史）；w_a / w_b 仍只存 t ≥ t_f − 3")
     a = ap.parse_args()
     out = OUT / "forks" / f"{a.split}_neutral"
     (out / "frames").mkdir(parents=True, exist_ok=True)
@@ -99,12 +101,13 @@ def main():
                 if tf[j] is None:
                     skipped["no_divergence_before_v"] += 1
                     continue
-                t_first = max(tf[j] - 3, 0)
+                t_first = 0 if a.all_steps else max(tf[j] - 3, 0)
+                t_w = max(tf[j] - 3, 0)
                 steps = []
                 for t in range(t_first, t_v + 1):
                     p = poses[t]
                     cA, eA = rvq.encode(WA[t])
-                    cB, eB = rvq.encode(WB[j][t])
+                    cB, eB = (cA, eA) if np.allclose(WA[t], WB[j][t], atol=1e-6) else rvq.encode(WB[j][t])
                     steps.append({
                         "t": t, "dist_v": round(s_v - p.s, 3),
                         "div": round(float(np.linalg.norm(WA[t][:, :2] - WB[j][t][:, :2], axis=1).max()), 3),
@@ -112,8 +115,10 @@ def main():
                         "codes_b": list(cB), "apos_b": E.apos_label(Bs[j].poly, p, floor[t], depth[t]),
                         "opos_a": E.opos_label(p.p, p.phi, floor[t], f["goal_a"], depth[t]),
                         "opos_b": E.opos_label(p.p, p.phi, floor[t], f["goal_b"], depth[t]),
-                        "w_a": np.round(WA[t], 4).tolist(), "w_b": np.round(WB[j][t], 4).tolist(),
                     })
+                    if t >= t_w:
+                        steps[-1]["w_a"] = np.round(WA[t], 4).tolist()
+                        steps[-1]["w_b"] = np.round(WB[j][t], 4).tolist()
                 records.append({
                     "fork_id": f"{a.split}-{f['route_a']}-{f['va']}-{f['route_b']}-{f['vb']}",
                     "scene": scene, "route_a": ra, "va": va, "route_b": f["route_b"], "vb": f["vb"],

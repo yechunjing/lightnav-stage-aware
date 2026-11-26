@@ -38,14 +38,24 @@ class Sample:
     frames: str
     t_f: int
     t_s: int | None          # 共同阶段的一个决策步（可能不存在）
+    t_w: int                 # 分岔监督所在的决策步：t_f（第 1 版）或分岔窗口 [t_f, t_v] 内随机一步（第 2 版）
 
 
 class ForkSet:
-    def __init__(self, split: str, delta: int = 5, max_tf: int = 10**9, seed: int = 0):
-        self.root = OUT / "forks" / split
+    """variant=""：gen_forks.py 的历史（沿 A 行驶）；variant="_neutral"：gen_neutral.py --all-steps 的中性历史。
+    fork_step="tf"：分岔监督只在 t_f；"window"：在 [t_f, t_v] 内均匀取一步（需中性历史，两条指令看到的画面相同）。"""
+
+    def __init__(self, split: str, delta: int = 5, max_tf: int = 10**9, seed: int = 0,
+                 variant: str = "", fork_step: str = "tf"):
+        self.root = OUT / "forks" / f"{split}{variant}"
+        self.fork_step = fork_step
         pairs = {json.loads(l)["pair_id"]: json.loads(l) for l in open(PAIRS / f"{split}.jsonl")}
         self.forks = [json.loads(l) for l in open(self.root / "forks.jsonl")]
         self.forks = [f for f in self.forks if f["t_f"] <= max_tf]
+        for f in self.forks:
+            assert f.get("t_first", 0) == 0, "steps 需从第 0 步开始（gen_neutral.py --all-steps）"
+        if fork_step == "window":
+            assert all("t_v" in f for f in self.forks) and variant == "_neutral", "window 监督需要中性历史"
         self.pairs = pairs
         self.delta = delta
         self.rng = random.Random(seed)
@@ -59,7 +69,8 @@ class ForkSet:
         p = self.pairs[self.rng.choice(f["pair_ids"])]
         hi = min(f["t_f"] - self.delta, t_same(f))
         ts = self.rng.randrange(hi) if hi > 0 else None
-        return Sample(f, p, str(self.root / f["frames"]), f["t_f"], ts)
+        tw = self.rng.randint(f["t_f"], min(f["t_v"], len(f["steps"]) - 1)) if self.fork_step == "window" else f["t_f"]
+        return Sample(f, p, str(self.root / f["frames"]), f["t_f"], ts, tw)
 
     def frames(self, path: str) -> np.ndarray:
         if path not in self._cache:
