@@ -54,6 +54,9 @@ def main():
     ap.add_argument("--w-anchor", type=float, default=1.0)
     ap.add_argument("--margin", type=float, default=1.0)
     ap.add_argument("--g-tokens", choices=["exact4", "coarse"], default="exact4")
+    ap.add_argument("--sft-tokens", choices=["same", "full"], default="same",
+                    help="分岔监督步上的 SFT 覆盖哪些位置。same：与 --g-tokens 相同（coarse 时只有 apos 邻域与 l0）；"
+                         "full：apos 邻域 + l0 + l1 + l2（细粒度码字决定何时转弯，第 3 版）")
     ap.add_argument("--delta", type=int, default=5)
     ap.add_argument("--variant", default="", help='""：沿 A 的历史；"_neutral"：中性历史')
     ap.add_argument("--fork-step", choices=["tf", "window"], default="tf",
@@ -125,7 +128,11 @@ def main():
                     ans_c, ans_w = answer(st, side, opos), answer(st, other, opos)
                     lp_c, tok_c = answer_lp(video, instr, ans_c)
                     g_c = g_terms(lp_c, tok_c, ans_c)
-                    nll = -tok_c.mean() if a.g_tokens == "exact4" else -g_c.mean()
+                    if a.sft_tokens == "full":
+                        soft = torch.logsumexp(lp_c[0, apos_id[neighbours(ans_c["apos"])]], 0)
+                        nll = -torch.stack([soft, tok_c[2], tok_c[3], tok_c[4]]).mean()
+                    else:
+                        nll = -tok_c.mean() if a.g_tokens == "exact4" else -g_c.mean()
                     loss = a.w_sft * nll
                     add(f"nll_{side}", nll.item())
                     if a.w_branch > 0:
