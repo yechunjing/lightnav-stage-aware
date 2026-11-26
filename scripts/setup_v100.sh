@@ -18,7 +18,8 @@ case $step in
 code)       # 1. 代码
   mkdir -p "$ROOT" && cd "$ROOT"
   [ -d LightNav-0 ] || git clone https://github.com/lightorigins/LightNav-0.git
-  [ -d stage_aware ] || git clone "${STAGE_AWARE_REMOTE:?设置 STAGE_AWARE_REMOTE 为 stage_aware 的 git 地址}" stage_aware
+  # 代码在私有仓库 haonan-ai/zhongqi 的 stage_aware 分支；V100 账号需有该仓库的读权限（如在仓库添加只读 Deploy key）
+  [ -d stage_aware ] || git clone -b stage_aware "${STAGE_AWARE_REMOTE:-git@github.com:haonan-ai/zhongqi.git}" stage_aware
   ;;
 ckpt)       # 2. 模型权重
   cd "$ROOT/LightNav-0"
