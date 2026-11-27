@@ -94,6 +94,7 @@ LightNav-0 仍以 bf16 加载，加载后整体转换；训练在 fp16 下自动
 
 - 环境与数据：`scripts/setup_v100.sh {code|ckpt|data|env_lightnav|env_habitat|regen|check}`（逐段执行）。
   只需 MP3D 的 `.glb` 与 `.navmesh`（6 GB），权重从 Hugging Face 下载；MP3D 协议禁止公开再分发，只能机器间直接拷贝。
-- 环境路径：`LIGHTNAV_ENV`（lightnav conda 环境）、`HABITAT_PY`（habitat 环境的 python）。
+- V100 上的布局：项目 `~/projects/lightnav/{LightNav-0,stage_aware}`，conda 命名环境 `lightnav`（推理 / 训练，含 git）与 `lightnav_habitat`（渲染）；`source ~/projects/lightnav/v100.env` 设置 `LIGHTNAV_ENV`、`HABITAT_PY`、`SA_DTYPE=fp16`。
+- V100 可访问 PyPI / 清华镜像 / PyTorch 官方源 / conda-forge / aihabitat / ModelScope，不能访问 GitHub 与 Hugging Face；代码与数据经用户 Mac 的反向隧道（本机 `ssh v100`）传输（`scripts/transfer_v100.sh`）。
 - 多卡：训练不分片，每组配置占一张卡并行；诊断与闭环用 `scripts/multi_gpu.sh {closed_loop|window|diag} <tag> [lora]`
   按连续分片拆到 `GPUS` 指定的卡上，跑完自动合并。

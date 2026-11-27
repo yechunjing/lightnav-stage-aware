@@ -11,7 +11,7 @@
 #   LightNav-0/data/datasets/R2R_VLNCE_v1-3_preprocessed   251 MB
 #   LightNav-0/data/datasets/FGR2R                          15 MB
 set -euo pipefail
-ROOT=${ROOT:-$HOME/stage_aware_ws}
+ROOT=${ROOT:-$HOME/projects/lightnav}
 step="${1:-help}"
 
 case $step in
@@ -21,9 +21,10 @@ code)       # 1. 代码
   # 代码在私有仓库 haonan-ai/zhongqi 的 stage_aware 分支；V100 账号需有该仓库的读权限（如在仓库添加只读 Deploy key）
   [ -d stage_aware ] || git clone -b stage_aware "${STAGE_AWARE_REMOTE:-git@github.com:haonan-ai/zhongqi.git}" stage_aware
   ;;
-ckpt)       # 2. 模型权重
-  cd "$ROOT/LightNav-0"
-  hf download LightOriginsHQ/LightNav-0 --local-dir checkpoints/LightNav-0
+ckpt)       # 2. 模型权重：V100 访问不了 Hugging Face，从 ModelScope 下载（同一文件，SHA-256 已核对一致）
+  "$HOME/anaconda3/envs/lightnav/bin/python" -m pip install -q -i https://pypi.tuna.tsinghua.edu.cn/simple modelscope
+  "$HOME/anaconda3/envs/lightnav/bin/modelscope" download --model LightOriginsHQ/LightNav-0 --local_dir "$ROOT/LightNav-0/checkpoints/LightNav-0"
+  sha256sum "$ROOT/LightNav-0/checkpoints/LightNav-0/model-00001-of-00001.safetensors"   # 应为 ffc4a925378a881a...
   ;;
 data)       # 3. 数据：从本机直接拷贝（在 V100 上执行；SRC=user@本机地址）
   : "${SRC:?设置 SRC=user@host（本机）}"
@@ -39,19 +40,23 @@ data)       # 3. 数据：从本机直接拷贝（在 V100 上执行；SRC=user@
   ;;
 env_lightnav)   # 4. 推理 / 训练环境（Python 3.11；与本机相同的 torch 2.10.0 / transformers 5.8.0，
                 #    PyPI 的 torch 2.10.0 已包含 V100 的 sm_70；V100 不需要 vLLM，不装）
-  conda create -y -n lightnav python=3.11
-  conda run -n lightnav pip install "torch==2.10.0" "torchvision==0.25.0"
-  conda run -n lightnav pip install -e "$ROOT/LightNav-0[video]"
-  conda run -n lightnav pip install "transformers==5.8.0"
-  echo "之后运行 stage_aware 脚本前： export LIGHTNAV_ENV=\$(conda info --base)/envs/lightnav"
+  # 驱动 550（CUDA 12.4）：用 torch 的 cu126 版本；该索引把 nvidia-* 依赖指向 V100 访问不了的 pypi.nvidia.com，
+  # 所以先不带依赖装本体，再从清华镜像补齐依赖。git 也从 conda-forge 装进这个环境（无需 sudo）。
+  conda create -y -n lightnav --override-channels -c conda-forge python=3.11 git
+  PY=$(conda info --base)/envs/lightnav/bin/python
+  $PY -m pip install --no-deps --index-url https://download.pytorch.org/whl/cu126 "torch==2.10.0+cu126" "torchvision==0.25.0+cu126"
+  $PY -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple "torch==2.10.0" "torchvision==0.25.0"
+  $PY -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -e "$ROOT/LightNav-0[video]" matplotlib
+  echo "之后运行 stage_aware 脚本前： source $ROOT/v100.env"
   ;;
 env_habitat)    # 5. Habitat 环境（与 LightNav-0 官方步骤相同）
   cd "$ROOT/LightNav-0"
-  conda env create -f habitat_server/environment.yml
-  conda run -n habitat pip install --no-deps "habitat-lab==0.3.20231024"
-  conda run -n habitat pip install --force-reinstall "numpy>=1.20,<1.24"
-  conda run -n habitat pip install -e habitat_server matplotlib
-  echo "之后： export HABITAT_PY=\$(conda info --base)/envs/habitat/bin/python"
+  sed '/^  - defaults$/d' habitat_server/environment.yml > /tmp/lightnav_habitat_env.yml   # defaults 频道需确认条款
+  conda env create -n lightnav_habitat -f /tmp/lightnav_habitat_env.yml
+  HP=$(conda info --base)/envs/lightnav_habitat/bin/python
+  $HP -m pip install --no-deps "habitat-lab==0.3.20231024"
+  $HP -m pip install --force-reinstall "numpy>=1.20,<1.24"
+  $HP -m pip install -e habitat_server "matplotlib<3.9"
   ;;
 regen)      # 6. 重新生成配对与分岔样本（确定性，结果应与本机一致；约 1 小时）
   cd "$ROOT/stage_aware"
