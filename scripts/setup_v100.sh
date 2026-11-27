@@ -58,6 +58,15 @@ env_habitat)    # 5. Habitat 环境（与 LightNav-0 官方步骤相同）
   $HP -m pip install --force-reinstall "numpy>=1.20,<1.24"
   $HP -m pip install -e habitat_server "matplotlib<3.9"
   ;;
+egl)        # 5b. 系统驱动若没有 NVIDIA EGL（/usr/share/glvnd/egl_vendor.d 只有 50_mesa.json），habitat-sim 无法离屏渲染。
+            #     不用 sudo：下载与驱动同版本的 libnvidia-gl 包解压到用户目录，用环境变量指向它（V100 上驱动为 550.54.15）
+  V=$(sed -n 's/.*Kernel Module *\([0-9.]*\).*/\1/p' /proc/driver/nvidia/version)
+  D=$ROOT/nvidia_egl; mkdir -p $D/lib && cd $D
+  python3 -c "import urllib.request; urllib.request.urlretrieve('https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/restricted/n/nvidia-graphics-drivers-550-server/libnvidia-gl-550-server_${V}-0ubuntu2_amd64.deb', 'gl.deb')"
+  dpkg-deb -x gl.deb extract && cp -a extract/usr/lib/x86_64-linux-gnu/*.so* lib/
+  echo "export __EGL_VENDOR_LIBRARY_FILENAMES=$D/extract/usr/share/glvnd/egl_vendor.d/10_nvidia.json" >> $ROOT/v100.env
+  echo "export LD_LIBRARY_PATH=$D/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}" >> $ROOT/v100.env
+  ;;
 regen)      # 6. 重新生成配对与分岔样本（确定性，结果应与本机一致；约 1 小时）
   cd "$ROOT/stage_aware"
   for s in val_unseen train; do
@@ -73,6 +82,6 @@ check)      # 7. 可行性检查：渲染等价、fp16 数值、速度（单卡�
   SA_DTYPE=fp16 CUDA_VISIBLE_DEVICES=0 ./run_lightnav.sh scripts/check_dtype.py --n 100
   ;;
 *)
-  sed -n 2,13p "$0"; echo "用法: ROOT=... bash scripts/setup_v100.sh {code|ckpt|data|env_lightnav|env_habitat|regen|check}"
+  sed -n 2,13p "$0"; echo "用法: ROOT=... bash scripts/setup_v100.sh {code|ckpt|data|env_lightnav|env_habitat|egl|regen|check}"
   ;;
 esac

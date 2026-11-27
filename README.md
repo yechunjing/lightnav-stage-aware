@@ -98,3 +98,4 @@ LightNav-0 仍以 bf16 加载，加载后整体转换；训练在 fp16 下自动
 - V100 可访问 PyPI / 清华镜像 / PyTorch 官方源 / conda-forge / aihabitat / ModelScope，不能访问 GitHub 与 Hugging Face；代码与数据经用户 Mac 的反向隧道（本机 `ssh v100`）传输（`scripts/transfer_v100.sh`）。
 - 多卡：训练不分片，每组配置占一张卡并行；诊断与闭环用 `scripts/multi_gpu.sh {closed_loop|window|diag} <tag> [lora]`
   按连续分片拆到 `GPUS` 指定的卡上，跑完自动合并。
+- V100 的驱动（550.54.15，.run 安装）没有带 NVIDIA EGL，habitat-sim 无法离屏渲染；按 `setup_v100.sh egl` 在用户目录放入同版本的 `libnvidia-gl` 库后，V100 渲染与本机逐像素一致（PSNR 138 dB）。
