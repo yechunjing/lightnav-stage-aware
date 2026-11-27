@@ -27,6 +27,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=6111)
     ap.add_argument("--lora", default="", help="训练得到的 LoRA 权重（outputs/train/<tag>/lora_*.pt）")
+    ap.add_argument("--constrained", action="store_true", help="按位置约束解码（每个位置只允许对应类别的 token）")
     a = ap.parse_args()
 
     from lightnav.habitat.policy import select_action_waypoint
@@ -41,7 +42,7 @@ def main():
         bundle.model.eval()
         print(f"loaded LoRA {a.lora}", flush=True)
     tok = bundle.tokenizer
-    allowed = M.allowed_ids(engine)
+    allowed = M.decode_allowlist(engine, a.constrained)
     decoder = TrackingAgent(engine, num_history_frames=int(bundle.num_history_frames),
                             rvq_bundle=load_rvq_bundle(ACTION_TOKENIZER, 10, num_frames=0, load_cluster_ids=False))
 

@@ -220,14 +220,19 @@ def continue_logprobs(engine, st: PromptState, tokens: list[int], keep_full: boo
 
 
 @torch.no_grad()
-def greedy_cached(engine, st: PromptState, allowed: torch.Tensor | None = None) -> list[int]:
-    """在缓存上逐 token 贪婪解码 5 个动作 token；allowed 为评测时使用的动作 token 白名单。"""
+def greedy_cached(engine, st: PromptState, allowed=None) -> list[int]:
+    """在缓存上逐 token 贪婪解码 5 个动作 token。
+
+    allowed：评测白名单。一个张量 = LightNav-0 默认的并集白名单（所有动作类 token 在每个位置都可选）；
+    长度为 5 的列表 = 按位置约束（第 k 个位置只允许第 k 类 token，见 allowed_by_slot）。
+    """
     logits = st.last_logits
     out = []
     for k in range(5):
-        if allowed is not None:
+        ids = allowed[k] if isinstance(allowed, (list, tuple)) else allowed
+        if ids is not None:
             masked = torch.full_like(logits, float("-inf"))
-            masked[allowed] = logits[allowed]
+            masked[ids] = logits[ids]
             logits = masked
         t = int(logits.argmax())
         out.append(t)
@@ -239,6 +244,29 @@ def greedy_cached(engine, st: PromptState, allowed: torch.Tensor | None = None) 
 
 def allowed_ids(engine) -> torch.Tensor:
     return torch.tensor(engine._get_traj_allowed_token_ids(), device=engine.bundle.device)
+
+
+def allowed_by_slot(engine) -> list[torch.Tensor]:
+    """按位置约束的白名单：apos / opos / act_l0 / act_l1 / act_l2 各自的 token。
+
+    若模型在并集白名单下的 argmax 本来就是该位置应有的类别，约束不改变输出；
+    只有在模型把某类 token 放错位置（如 opos 之后直接输出 act_l2）时才起作用。"""
+    tok = engine.bundle.tokenizer
+
+    def probe(fmt):
+        out = []
+        for i in range(65536):
+            t = tok.convert_tokens_to_ids(fmt(i))
+            if t is None or t == tok.unk_token_id:
+                break
+            out.append(int(t))
+        return torch.tensor(out, device=engine.bundle.device)
+    return [probe(lambda i: f"<apos_{i}>"), probe(lambda i: f"<opos_{i}>"),
+            probe(lambda i: f"<act_l0_{i}>"), probe(lambda i: f"<act_l1_{i}>"), probe(lambda i: f"<act_l2_{i}>")]
+
+
+def decode_allowlist(engine, constrained: bool):
+    return allowed_by_slot(engine) if constrained else allowed_ids(engine)
 
 
 def action_token_ids(tok, a: dict[str, int]) -> list[int]:

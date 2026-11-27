@@ -35,6 +35,7 @@ def main():
     ap.add_argument("--sample", type=int, default=800)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--lora", default="")
+    ap.add_argument("--constrained", action="store_true", help="按位置约束解码（每个位置只允许对应类别的 token）")
     ap.add_argument("--tag", required=True)
     ap.add_argument("--shard", default="", help="i/n：只跑第 i 个连续分片（多卡并行）")
     a = ap.parse_args()
@@ -64,7 +65,7 @@ def main():
         bundle.model.eval()
         print(f"loaded LoRA {a.lora}", flush=True)
     tok = bundle.tokenizer
-    allowed = M.allowed_ids(engine)
+    allowed = M.decode_allowlist(engine, a.constrained)
     apos_id = torch.tensor([tok.convert_tokens_to_ids(f"<apos_{k}>") for k in range(1300)], device=bundle.device)
     rvq = RVQ()
 
