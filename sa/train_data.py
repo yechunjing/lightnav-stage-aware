@@ -79,3 +79,28 @@ class ForkSet:
                 self._cache.popitem(last=False)
         self._cache.move_to_end(path)
         return self._cache[path]
+
+
+class FullRouteSet:
+    """gen_full.py 的完整路线（起点 → 终点 → 停止）。sample() 返回 (路线记录, 指令, 决策步 t, 帧文件)。
+
+    以概率 tail_prob 在最后 tail 步（接近终点与停止步）中取，否则在全路线均匀取：
+    停止行为只发生在少数几步，均匀采样几乎学不到。"""
+
+    def __init__(self, split: str, tail: int = 15, tail_prob: float = 0.5, seed: int = 0):
+        self.root = OUT / "forks" / f"{split}_full"
+        self.routes = []
+        for f in sorted(self.root.glob("full*.jsonl")):
+            self.routes += [json.loads(l) for l in open(f)]
+        assert self.routes, f"no routes in {self.root}"
+        self.tail, self.tail_prob = tail, tail_prob
+        self.rng = random.Random(seed + 1)
+
+    def __len__(self):
+        return len(self.routes)
+
+    def sample(self):
+        r = self.rng.choice(self.routes)
+        n = len(r["steps"])
+        t = self.rng.randrange(max(n - self.tail, 0), n) if self.rng.random() < self.tail_prob else self.rng.randrange(n)
+        return r, self.rng.choice(r["instructions"]), t, str(self.root / r["frames"])

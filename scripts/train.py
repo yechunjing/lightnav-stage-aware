@@ -32,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sa import lightnav_model as M          # noqa: E402
 from sa import lora as L                    # noqa: E402
 from sa.paths import OUT                    # noqa: E402
-from sa.train_data import ForkSet, answer, neighbours   # noqa: E402
+from sa.train_data import ForkSet, FullRouteSet, answer, neighbours   # noqa: E402
 
 G_POS = [0, 2, 3, 4]       # apos, l0, l1, l2
 
@@ -52,6 +52,10 @@ def main():
     ap.add_argument("--w-branch", type=float, default=1.0)
     ap.add_argument("--w-shared", type=float, default=0.2)
     ap.add_argument("--w-anchor", type=float, default=1.0)
+    ap.add_argument("--w-full-anchor", type=float, default=0.0,
+                    help="完整路线（含接近终点与停止步）上向基座蒸馏的权重（第 4 版；需要 gen_full.py 的数据）")
+    ap.add_argument("--full-tail", type=int, default=15)
+    ap.add_argument("--full-tail-prob", type=float, default=0.5)
     ap.add_argument("--margin", type=float, default=1.0)
     ap.add_argument("--g-tokens", choices=["exact4", "coarse"], default="exact4")
     ap.add_argument("--sft-tokens", choices=["same", "full"], default="same",
@@ -73,6 +77,7 @@ def main():
     torch.manual_seed(a.seed)
 
     data = ForkSet(a.split, delta=a.delta, max_tf=a.max_tf, seed=a.seed, variant=a.variant, fork_step=a.fork_step)
+    full = FullRouteSet(a.split, tail=a.full_tail, tail_prob=a.full_tail_prob, seed=a.seed) if a.w_full_anchor > 0 else None
     engine, bundle = M.load_engine("hf")
     model = bundle.model
     names = L.add_lora(model, r=a.rank, alpha=a.alpha, dropout=a.dropout)
@@ -164,6 +169,20 @@ def main():
                     add("shared_kl", sym.item())
                 if torch.is_tensor(loss):
                     scaler.scale(loss / a.accum).backward()
+            # ---- 完整路线：向基座蒸馏（保留停止与路线跟随行为）
+            if full is not None:
+                r, instr, t, fpath = full.sample()
+                st_r = r["steps"][t]
+                ans = {"apos": st_r["apos"], "opos": st_r["opos"], "act_l0": st_r["codes"][0],
+                       "act_l1": st_r["codes"][1], "act_l2": st_r["codes"][2]}
+                video = M.frames_to_tensor(list(data.frames(fpath)[: t + 1]), bundle)
+                lpF, _ = answer_lp(video, instr, ans)
+                with torch.no_grad(), L.lora_disabled(model):
+                    lp0, _ = answer_lp(video, instr, ans)
+                klF = (lp0.exp() * (lp0 - lpF)).sum(-1).mean()
+                scaler.scale(a.w_full_anchor * klF / a.accum).backward()
+                add("full_anchor_kl", klF.item())
+                add("full_tail", float(len(r["steps"]) - t <= a.full_tail))
             add("t_f", s.t_f)
             add("t_w_minus_tf", s.t_w - s.t_f)
 

@@ -136,9 +136,13 @@ def main():
     ap.add_argument("--sample", type=int, default=0, help="随机抽取 N 个 episode（0 = 全部）")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--shard", default="")
+    ap.add_argument("--episodes-from", default="", help="只在该结果文件中出现过的 episode 里抽样（与已有模型同一批对比）")
     a = ap.parse_args()
 
     eps = load_episodes(a.split)
+    if a.episodes_from:
+        keep = {json.loads(l)["episode_id"] for l in open(a.episodes_from)}
+        eps = [e for e in eps if e["episode_id"] in keep]
     if a.sample:
         keep = set(random.Random(a.seed).sample([e["episode_id"] for e in eps], a.sample))
         eps = [e for e in eps if e["episode_id"] in keep]
