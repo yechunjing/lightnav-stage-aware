@@ -252,15 +252,20 @@ v4a 的 CFS 比第 3 版低，原因全部是“分岔口停住”回升（6.0% 
 
 ## 6. 正在运行的任务（2026-11-29 17:40）
 
-全部在 V100 上以 nohup/setsid 后台运行，日志在 `~/projects/lightnav/logs/`。
+全部在 V100 上以 nohup/setsid 后台运行，日志在 `~/projects/lightnav/logs/`。用户已同意三张卡都可以用于以下三项实验（11-29）。
 
 | 任务 | 显卡 | 进度 | 预计 |
 |---|---|---|---|
-| v4a（`--w-full-anchor 1`），`v100_run.sh`（`run_v4a.log`） | GPU 2 | 训练（06:41）、完整 episode（10:53）、窗口诊断（13:07）已完成；分岔闭环约 400 / 651 | 约 11-29 19:40 |
-| v4b（`--w-full-anchor 3`）（`run_v4b.log`） | GPU 0 | 训练（10:57）、完整 episode（15:08）已完成；窗口诊断约 720 / 800 → 分岔闭环 | 约 11-30 00:30 |
-| 第 1、2 版 V100 重评 | — | 已完成（11-29 02:20） | — |
+| v4a 原口径分岔闭环（`v100_run.sh`，`run_v4a.log`） | GPU 2 | 约 400 / 651 | 约 11-29 19:40 |
+| v4b 窗口诊断 → 原口径分岔闭环（`run_v4b.log`） | GPU 0 | 窗口诊断收尾 | 约 11-30 00:30 |
+| **实验 2**：v4a 完整 episode 补到 500 个（`v100_eval_r2r.sh`，`r2r_r2r_v4a.log`） | GPU 1 | 200 + 新的 300 | 约 11-29 23:40 |
+| **实验 1 + 3**：队列 `v100_queue2.sh`（`queue2.txt`，日志 `queue2.log`，每个任务的日志 `job_<类型>_<tag>.log`） | 全部 | 见下 | 约 11-30 夜间至 12-01 |
 
-GPU 1 空闲。
+队列顺序（每卡至多 2 个任务）：
+1. **实验 1**（分岔起点到终点的闭环，`--to-goal`，每个模型两个分片）：基座、v4a →（训练 sft_full）→ 第 3 版、仅 SFT →（训练 v4a_s1、sft_full_s1）→ v4b；
+2. **实验 3**：`sft_full` = 仅 SFT + 完整路线蒸馏（`--w-branch 0 --w-shared 0 --w-full-anchor 1`）；`v4a_s1`、`sft_full_s1` 为 seed 1 的重复。
+   训练结束后自动追加窗口诊断、完整 episode（同一批 200 个）与 `--to-goal` 闭环。
+专家自检（`goal_expert`）已完成：单次成功 99.8%，651 个分岔中 567 个可区分（专家配对可区分成功 100%）。
 
 **第 4 版的验收**：完整 episode 上 SPL、nDTW、平均步数回到基座水平（同一批 episode，`python scripts/r2r_summary.py r2r_base r2r_v4a r2r_v4b`）—— **已达到**；
 同时分岔闭环 CFS 保持在约 58%（`closed_loop_compare.py base_v100 v3_v100 v4a v4b`）—— 原口径未达到（部分结果 51.9 vs 56.1），放宽口径持平（§5.8）。
@@ -321,8 +326,14 @@ R2R_N=200 nohup setsid bash scripts/v100_run.sh <GPU> <tag> <端口> --w-full-an
 # 评测已有模型（窗口诊断 + 分岔闭环 / 完整 episode）
 nohup setsid bash scripts/v100_eval.sh <GPU> <tag> <端口> [lora.pt] > /dev/null 2>&1 &
 R2R_SAMPLE=200 nohup setsid bash scripts/v100_eval_r2r.sh <GPU> <tag> <端口> [lora.pt] > /dev/null 2>&1 &
-# 自动排队：queue.txt 每行 "<tag> <lora 路径或 -> [fork|r2r]"，哪张卡空出来就启动下一项
+# 自动排队：queue.txt 每行 "<tag> <lora 路径或 -> [fork|r2r]"，哪张卡空出来就启动下一项（旧版，每卡一个任务）
 nohup setsid bash scripts/v100_queue.sh > /dev/null 2>&1 &
+# 自动排队第二版（11-29 起使用）：queue2.txt 每行 "<类型> <tag> <lora 路径或 -> [额外参数]"，类型 goal / fork / window / r2r / train
+# （见 scripts/v100_job.sh）；每卡至多 2 个任务；train 完成后自动追加该模型的评测
+nohup setsid bash scripts/v100_queue2.sh > /dev/null 2>&1 &
+# 分岔起点到终点的闭环（推荐的分岔口径）与汇总
+$HABITAT_PY scripts/closed_loop.py --policy server --port <端口> --tag <tag> --to-goal [--shard 0/2]   # → val_unseen_goal_<tag>*.jsonl
+$LIGHTNAV_ENV/bin/python scripts/goal_compare.py base_v100 v4a <tag>                  # 主口径：可区分分岔上的配对可区分成功
 # 汇总
 $LIGHTNAV_ENV/bin/python scripts/closed_loop_compare.py base_v100 v3_v100 <tag>      # 分岔闭环，成对检验
 $LIGHTNAV_ENV/bin/python scripts/window_summary.py outputs/diag/window_base_v100.jsonl outputs/diag/window_<tag>.jsonl
