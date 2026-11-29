@@ -15,6 +15,10 @@
 在下一节点离 v 很近时会失效（如 v 与下一节点相距 0.9 m，智能体一到 v 就被判为进入该分支），
 这里同时记录该口径（entered_node）供对照。
 CFS = 两次执行均进入对应分支的配对比例；PDR = 到达 v（1.0 m 内）之前偏离共同路段超过 1.0 m 的执行比例。
+
+--to-goal（2026-11-29）：进入分支后不结束，继续执行到策略停止或 200 步，按 R2R 口径判定：结束时到该指令终点的测地线距离
+< 3 m 为成功（success）；同时离另一条指令的终点 ≥ 3 m 为可区分的成功（disc_success）。配对成功 = 两条指令都成功。
+动机：78% 的分岔有一支在 v 之后 < 3 m 就到终点，原 CFS 会把“停在自己终点附近”判为失败。结果写到 tag 前加 goal_ 的文件。
 """
 
 from __future__ import annotations
@@ -44,6 +48,8 @@ DEV = 1.0            # m，过早偏离阈值
 COMMIT = 1.5         # m，判定进入分支时离 v 的最小距离
 BRANCH_LEN = 5.0     # m，分支参考路径取 v 之后的长度
 MAX_STEPS = 60
+GOAL_MAX_STEPS = 200  # --to-goal：t0 处到终点的剩余路程 p99 12.7 m、最长 15.5 m（专家 0.15 m/步约 100 步）
+SUCCESS = 3.0         # m，R2R 成功半径
 
 
 def select_cases(split: str) -> list[tuple[dict, dict]]:
@@ -112,6 +118,13 @@ def velocity_cmd(w) -> tuple[float, float]:
     return raw(w[0] / DT, *LIN), raw(math.degrees(w[2]) / DT, *ANG)
 
 
+def geodesic_distance(sim, a, b) -> float:
+    p = habitat_sim.ShortestPath()
+    p.requested_start = np.asarray(a, dtype=np.float32)
+    p.requested_end = np.asarray(b, dtype=np.float32)
+    return float(p.geodesic_distance) if sim.pathfinder.find_path(p) else float("inf")
+
+
 def hdist(p, q) -> float:
     return math.hypot(p[0] - q[0], p[2] - q[2]) if abs(p[1] - q[1]) < 1.5 else float("inf")
 
@@ -133,7 +146,8 @@ def truncate(pts, length):
     return pts[: max(k, 2)]
 
 
-def run_episode(sim, agent, conn, f, pair, which, shared, nodes, t0, frames_path, polys, branches):
+def run_episode(sim, agent, conn, f, pair, which, shared, nodes, t0, frames_path, polys, branches,
+                to_goal=False, goals=None, max_steps=MAX_STEPS):
     commit = {k: min(COMMIT, 0.8 * float(np.linalg.norm(np.diff(b[:, [0, 2]], axis=0), axis=1).sum()))
               for k, b in branches.items()}
     pose_arr = np.load(frames_path)["pose"]
@@ -146,8 +160,9 @@ def run_episode(sim, agent, conn, f, pair, which, shared, nodes, t0, frames_path
     v, next_a, next_b = nodes
     traj, texts = [], []
     reached_v, max_dev_pre_v, entered, entered_node, stopped = None, 0.0, None, None, False
+    entered_step, min_own = None, float("inf")
     s_exp = None
-    for k in range(MAX_STEPS):
+    for k in range(max_steps):
         p, phi = agent.pose()
         traj.append([*p.tolist(), phi])
         d_sh = seg_dist(p, shared)
@@ -163,10 +178,13 @@ def run_episode(sim, agent, conn, f, pair, which, shared, nodes, t0, frames_path
         best = "a" if da <= db else "b"
         rv = hdist(p, v)
         left_shared = reached_v is not None or d_sh > 0.5      # 尚在 v 之前的共同路段上时不判定
-        if left_shared and (rv >= commit[best] and min(da, db) < min(REACH, d_sh)
-                            or rv == float("inf") and min(da, db) < REACH):
-            entered = best
-            break
+        if entered is None and left_shared and (rv >= commit[best] and min(da, db) < min(REACH, d_sh)
+                                                or rv == float("inf") and min(da, db) < REACH):
+            entered, entered_step = best, k
+            if not to_goal:
+                break
+        if to_goal:
+            min_own = min(min_own, geodesic_distance(sim, p, goals[which]))
         if conn is not None:
             wire.send(conn, {"cmd": "step"}, {"rgb": agent.observe()})
             h, _ = wire.recv(conn)
@@ -191,8 +209,15 @@ def run_episode(sim, agent, conn, f, pair, which, shared, nodes, t0, frames_path
         da, db = seg_dist(p, branches["a"]), seg_dist(p, branches["b"])
         if hdist(p, v) >= 0.5 and min(da, db) < REACH and abs(da - db) > 0.2:
             entered = "a" if da < db else "b"
+    goal_rec = {}
+    if to_goal:
+        other = "b" if which == "a" else "a"
+        d_own, d_oth = geodesic_distance(sim, p, goals[which]), geodesic_distance(sim, p, goals[other])
+        goal_rec = {"d_goal_own": round(d_own, 3), "d_goal_other": round(d_oth, 3), "success": d_own < SUCCESS,
+                    "disc_success": d_own < SUCCESS and d_oth >= SUCCESS, "oracle": min(min_own, d_own) < SUCCESS,
+                    "entered_step": entered_step, "hit_cap": not stopped and len(traj) - 1 >= max_steps}
     return {"which": which, "entered": entered, "correct": entered == which, "entered_node": entered_node,
-            "reached_v": reached_v,
+            **goal_rec, "reached_v": reached_v,
             "max_dev_pre_v": round(max_dev_pre_v, 3), "premature": max_dev_pre_v > DEV,
             "steps": len(traj) - 1, "stopped": stopped, "traj": np.round(traj, 3).tolist(), "texts": texts}
 
@@ -206,14 +231,17 @@ def main():
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--tag", default="")
     ap.add_argument("--shard", default="", help="i/n：只跑第 i 个连续分片（多卡并行，每片配一个 policy_server）")
+    ap.add_argument("--to-goal", action="store_true", help="执行到策略停止，按到终点的测地线距离判定（见文件头）")
+    ap.add_argument("--max-steps", type=int, default=0, help="默认 60；--to-goal 时 200")
     a = ap.parse_args()
+    max_steps = a.max_steps or (GOAL_MAX_STEPS if a.to_goal else MAX_STEPS)
 
     cases = select_cases(a.split)
     if a.limit:
         cases = cases[: a.limit]
     from sa import shard as SH
     cases = SH.take(cases, a.shard)
-    out = OUT / "closed_loop" / f"{a.split}_{a.tag or a.policy}{SH.suffix(a.shard)}.jsonl"
+    out = OUT / "closed_loop" / f"{a.split}_{'goal_' if a.to_goal else ''}{a.tag or a.policy}{SH.suffix(a.shard)}.jsonl"
     out.parent.mkdir(parents=True, exist_ok=True)
     done = {json.loads(l)["fork_id"] for l in open(out)} if out.exists() else set()
     print(f"{len(cases)} cases, {len(done)} done", flush=True)
@@ -250,11 +278,15 @@ def main():
             branches = {"a": truncate(ptsA[idxA[f["va"] - 1]:], BRANCH_LEN), "b": truncate(tail, BRANCH_LEN)}
             t0 = max(f["t_f"] - a.delta, 0)
             frames_path = OUT / "forks" / a.split / f["frames"]
-            runs = [run_episode(sim, agent, conn, f, pair, w, shared, nodes, t0, frames_path, polys, branches)
-                    for w in ("a", "b")]
+            goals = {"a": f["goal_a"], "b": f["goal_b"]}
+            runs = [run_episode(sim, agent, conn, f, pair, w, shared, nodes, t0, frames_path, polys, branches,
+                                a.to_goal, goals, max_steps) for w in ("a", "b")]
             rec = {"fork_id": f["fork_id"], "pair_id": pair["pair_id"], "t0": t0, "t_f": f["t_f"],
                    "angle": f["angle"], "suffix_b_whole": pair["suffix_b_whole"],
                    "cfs": all(r["correct"] for r in runs), "runs": runs}
+            if a.to_goal:
+                rec["pair_success"] = all(r["success"] for r in runs)
+                rec["pair_disc"] = all(r["disc_success"] for r in runs)
             fo.write(json.dumps(rec) + "\n")
             fo.flush()
             if n % 10 == 0:
@@ -270,6 +302,12 @@ def main():
           f"PDR {100 * np.mean([r['premature'] for r in runs]):.1f}%  "
           f"undecided {100 * np.mean([r['entered'] is None for r in runs]):.1f}%  | node-reach CFS "
           f"{100 * np.mean([all(r['entered_node'] == r['which'] for r in row['runs']) for row in rows]):.1f}%")
+    if a.to_goal:
+        print(f"to-goal: pair SR {100 * np.mean([r['pair_success'] for r in rows]):.1f}%  "
+              f"pair disc SR {100 * np.mean([r['pair_disc'] for r in rows]):.1f}%  "
+              f"run SR {100 * np.mean([r['success'] for r in runs]):.1f}%  "
+              f"hit cap {100 * np.mean([r['hit_cap'] for r in runs]):.1f}%  "
+              f"mean steps {np.mean([r['steps'] for r in runs]):.1f}")
 
 
 if __name__ == "__main__":
