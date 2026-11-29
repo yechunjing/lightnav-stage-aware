@@ -94,7 +94,10 @@ def main():
             if f["frames"] != cur:
                 video_all = M.frames_to_tensor(list(np.load(root / f["frames"])["rgb"]), bundle)
                 cur = f["frames"]
-            chosen = sorted({min(f["steps"], key=lambda s: abs(s["dist_v"] - d))["t"] for d in DISTS})
+            # 只在有参考轨迹的步（t ≥ t_f − 3）中选：val 的中性历史只存这些步；train 的存了第 0 步起的全部标签，
+            # 不加限制会选到更早的步（口径与 val 不同，且缺 w_a / w_b）
+            cand = [s for s in f["steps"] if "w_a" in s]
+            chosen = sorted({min(cand, key=lambda s: abs(s["dist_v"] - d))["t"] for d in DISTS})
             rows = []
             for t in chosen:
                 st = next(s for s in f["steps"] if s["t"] == t)

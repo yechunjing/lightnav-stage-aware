@@ -4,7 +4,7 @@
 # 类型：
 #   goal    分岔起点到终点的闭环（closed_loop.py --to-goal）；额外参数可为分片 i/n
 #   fork    原口径分岔闭环（至多 60 步，进入分支即结束）
-#   window  窗口诊断（800 对）
+#   window  窗口诊断（800 对）；额外参数传给 diagnose_window.py（如 --split train，此时 TAG 要与 val 的区分开）
 #   r2r     完整 episode：基座 500 个中按 seed 1 抽 R2R_N 个（默认 200，与第 4 版同一批）；结果 tag 为 r2r_<TAG>
 #   train   训练（第 3 版公共设置 + 额外参数），完成后把 window / r2r / goal 0/2 / goal 1/2 追加到队列 $QUEUE
 set -u
@@ -36,7 +36,7 @@ case $KIND in
     "$HABITAT_PY" scripts/closed_loop.py --split val_unseen --policy server --port "$PORT" --tag "$TAG" \
       > "$SA_WS/logs/closed_loop_$TAG.log" 2>&1 || log "失败 rc=$?" ;;
   window)
-    ./run_lightnav.sh scripts/diagnose_window.py --sample 800 --tag "$TAG" --constrained "${LARG[@]}" \
+    ./run_lightnav.sh scripts/diagnose_window.py --sample 800 --tag "$TAG" --constrained "${LARG[@]}" "$@" \
       > "$SA_WS/logs/window_$TAG.log" 2>&1 || log "失败 rc=$?" ;;
   r2r)
     start_server "server_r2r_$TAG.log" || exit 1
