@@ -32,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sa import lightnav_model as M          # noqa: E402
 from sa import lora as L                    # noqa: E402
 from sa.paths import OUT                    # noqa: E402
-from sa.train_data import ForkSet, FullRouteSet, answer, neighbours   # noqa: E402
+from sa.train_data import ForkSet, FullRouteSet, MixForkSet, answer, neighbours   # noqa: E402
 
 G_POS = [0, 2, 3, 4]       # apos, l0, l1, l2
 
@@ -66,6 +66,8 @@ def main():
     ap.add_argument("--fork-step", choices=["tf", "window"], default="tf",
                     help="分岔监督位置：只在 t_f（第 1 版）或 [t_f, t_v] 窗口内随机一步（第 2 版）")
     ap.add_argument("--max-tf", type=int, default=120, help="跳过 t_f 过大的样本（显存）")
+    ap.add_argument("--split-weights", default="", help="--split 为逗号分隔的多个 split 时的抽样权重（默认等权）；"
+                                                         "完整路线蒸馏用第一个 split 的 _full 数据")
     ap.add_argument("--save-every", type=int, default=500)
     ap.add_argument("--log-every", type=int, default=10)
     ap.add_argument("--seed", type=int, default=0)
@@ -76,8 +78,16 @@ def main():
     json.dump({**vars(a), "dtype": M.DTYPE_NAME}, open(out / "args.json", "w"), indent=1)
     torch.manual_seed(a.seed)
 
-    data = ForkSet(a.split, delta=a.delta, max_tf=a.max_tf, seed=a.seed, variant=a.variant, fork_step=a.fork_step)
-    full = FullRouteSet(a.split, tail=a.full_tail, tail_prob=a.full_tail_prob, seed=a.seed) if a.w_full_anchor > 0 else None
+    splits = a.split.split(",")
+    sets = [ForkSet(sp, delta=a.delta, max_tf=a.max_tf, seed=a.seed + 13 * i, variant=a.variant, fork_step=a.fork_step)
+            for i, sp in enumerate(splits)]
+    if len(sets) == 1:
+        data = sets[0]
+    else:
+        w = [float(x) for x in a.split_weights.split(",")] if a.split_weights else [1.0] * len(sets)
+        data = MixForkSet(sets, w, seed=a.seed)
+        print("fork sets: " + ", ".join(f"{sp} {len(st)} (w {x})" for sp, st, x in zip(splits, sets, w)), flush=True)
+    full = FullRouteSet(splits[0], tail=a.full_tail, tail_prob=a.full_tail_prob, seed=a.seed) if a.w_full_anchor > 0 else None
     engine, bundle = M.load_engine("hf")
     model = bundle.model
     names = L.add_lora(model, r=a.rank, alpha=a.alpha, dropout=a.dropout)

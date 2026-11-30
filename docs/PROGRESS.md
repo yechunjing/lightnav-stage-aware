@@ -306,23 +306,60 @@ v4a 的 CFS 比第 3 版低，原因全部是“分岔口停住”回升（6.0% 
 - **诊断结果（11-30）：瓶颈是泛化，不是容量或训练量。**
   - 训练集（train 中抽 800 对，即训练用过的分岔）上的窗口诊断：基座 47.0 / 56.0 / 60.9 → v4a **74.3 / 82.0 / 85.9**（三处 z ≈ 13）；
     val 上基座约 48 / 58 / 55 → v4a 57 / 67 / 66。基座在 train 与 val 上相同，训练后 train 比 val 高约 15–20 个点。
-  - val 学习曲线（第 300 / 600 / 900 次迭代部分完成，共同样本 1,716 个）：0.75 m 处基座 57.9 → 第 300 次 65.3 → 600 次 64.8 → 900 次 66.0 → 1200 次 67.4；
-    **第 300 次迭代（约 0.3 个 epoch）就拿到了大部分提升**，之后 val 几乎不涨，而训练集继续上升。
+  - val 学习曲线（800 对全部完成；1.2 / 0.75 / 0.3 m 双向正确 %）：基座 46.5 / 54.2 / 52.0 → 第 300 次 51.6 / 64.6 / 64.1 → 600 次 53.8 / 64.4 / 65.6
+    → 900 次 54.8 / 64.9 / 64.2 → 1200 次 56.6 / 66.5 / 64.8。**0.75 m 与 0.3 m 处第 300 次迭代（约 0.3 个 epoch）就拿到了几乎全部提升**，
+    1.2 m 处仍缓慢上升；训练集继续上升。
   - 含义：模型很快学会可泛化的部分（方向词等），之后主要在记训练分岔。**加容量、训练更久、调损失都不会抬高 val 上限；杠杆是数据的多样性**
     （更多场景、更多分岔与指令），或减少记忆（数据增强、早停）。早停到约 300 次迭代还可能减轻副作用，值得在下一版考虑。
 
+### 5.11 新方向：把反事实监督扩展到任意决策点（2026-11-30 起，进行中）
+
+用户（11-30）：参考先进论文的方法自主推进科研，先做出成果，叙事以后再定，不需要与导师商量，暂无时间节点。
+
+**文献要点**：
+- 策略只看观测就能预测动作、因而忽略指令（“后验坍缩”/“视觉压过语言”）在 VLA 与导航中普遍存在：
+  CAST（arXiv 2508.13446）、LIBERO-CF / CAG（2602.17659）、RoboFollow（2609.25636）、Encoded but Not in Control（2610.06235）。
+- 推理时引导（CFG 类）效果不稳：CAG 在 LIBERO-CF 上有效，RoboFollow 报告 CFG 等四种补救都失败。LightNav 未做指令 dropout 训练，不作为主线。
+- 有效的是：① 大规模反事实标注——CAST 用 VLM 在决策点生成替代指令 + 反事实动作，不采新数据，导航成功率翻倍（无法渲染反事实观测）；
+  ② 数据规模与场景多样性——ScaleVLN（1,200+ 场景、490 万条，seen/unseen 差距 8% → 1%）、SRDF（生成器—导航器互相过滤的数据飞轮）；
+  ③ 在策略纠错——视频大模型 VLN-CE 中 DAgger 是单项最大增益（StreamVLN +5.5 SR、SimpleVLN +7.5 SR），CorrectNav 用错误轨迹生成纠错数据，
+  SeekVLN 在 RL 中用反事实奖励。LightNav-0 自身用了 GRPO。
+- 与 §5.10 的诊断一致：我们的反事实数据只来自 3,813 处“人工路线恰好分岔”的地方，很快被学完并开始记忆。
+
+**方案**（模拟器版的 CAST：能渲染真实的反事实观测）：
+1. `scripts/mine_branches.py`：R2R train + EnvDrop 14.6 万条路线合并出导航图（7,246 节点 / 11,555 边，R2R train 单独为 5,051 / 5,900）；
+   在 train 路线 A 的子指令边界节点 v（要求覆盖分支边的子指令恰好从 v 开始，前缀恰好描述到 v）上，取经过 v、夹角 ≥ 45°、不回到 A 已走路段的路线延续为分支 B
+   （v 后 1–4 个节点、2–12 m），排除已有真实分岔。结果：5,310 个决策点、**10,794 条新分支**（现有真实分岔的 2.8 倍）、15,958 个指令配对
+   （`outputs/pairs/train_syn_raw.jsonl`）。
+2. `scripts/render_branches.py`：两条分支的画面（出发点 + 每支 8 帧）。val 651 个分岔（`outputs/branches/val_unseen/`，1.4 GB）与
+   10,794 条合成分支（`outputs/branches/train_syn_raw/`）已渲染完成。
+3. `scripts/gen_suffix.py`：Qwen3-VL-8B-Instruct 生成两条分支的后缀（**两支都用生成的后缀**，避免“人写 = A、生成 = B”的风格捷径）；
+   转向方向由几何给出（与人写后缀中 left / right 的一致率 92.9%），VLM 只负责地标与停止位置；同一决策点的 A 分支只生成一次。
+4. `scripts/vlm_probe.py`：VLM 判别——看两条分支的画面与后缀，比较答案 “1” / “2” 的 logit，两种呈现顺序平均。
+   先用于**探针**（val 上用人写的后缀：通用 VLM 能否把后缀对应到分支），再用于过滤生成的后缀。
+5. `scripts/build_syn_pairs.py`：判别通过（两条生成后缀都判对且 |score| ≥ margin）的写成 `outputs/pairs/train_syn.jsonl`；
+   之后 `gen_neutral.py --split train_syn --all-steps` 生成中性历史与标签，`train.py --split train,train_syn --split-weights …` 混合训练
+   （`sa/train_data.MixForkSet`；完整路线蒸馏仍用 train）。
+6. 之后：分岔处的反事实 DAgger（针对闭环 PDR 与走过头）。
+
+**状态**（11-30 12:00）：Qwen3-VL-8B-Instruct（ModelScope）用官方 CLI 下载失败但返回成功（4 个权重文件损坏，耽误约 1.5 小时），
+改用 `tools_venv/download_ms.py`（分块并行 + SHA-256 校验）重下，机器总带宽约 5 MB/s。下完后先跑探针。
+
 ---
 
-## 6. 正在运行的任务（2026-11-29 22:10）
+## 6. 正在运行的任务（2026-11-30 12:00）
 
-全部在 V100 上以 nohup/setsid 后台运行，日志在 `~/projects/lightnav/logs/`。用户已同意三张卡都可以用于以下三项实验（11-29）。
+全部在 V100 上以 nohup/setsid 后台运行，日志在 `~/projects/lightnav/logs/`。用户已同意三张卡都可以用（11-29）。
 
-| 任务 | 显卡 | 进度 | 预计 |
-|---|---|---|---|
-| v4a 原口径分岔闭环（`v100_run.sh`，`run_v4a.log`） | GPU 2 | 约 400 / 651 | 约 11-29 19:40 |
-| v4b 窗口诊断 → 原口径分岔闭环（`run_v4b.log`） | GPU 0 | 窗口诊断收尾 | 约 11-30 00:30 |
-| **实验 2**：v4a 完整 episode 补到 500 个（`v100_eval_r2r.sh`，`r2r_r2r_v4a.log`） | GPU 1 | 200 + 新的 300 | 约 11-29 23:40 |
-| **实验 1 + 3**：队列 `v100_queue2.sh`（`queue2.txt`，日志 `queue2.log`，每个任务的日志 `job_<类型>_<tag>.log`） | 全部 | 见下 | 约 11-30 夜间至 12-01 |
+| 任务 | 显卡 | 进度（11-30 12:00） |
+|---|---|---|
+| 训练 `sft_full`（仅 SFT + 完整路线蒸馏） | GPU 0 | 约 660 / 1200 次迭代；完成后自动追加评测 |
+| 训练 `v4a_s1`（v4a，seed 1） | GPU 1 | 约 180 / 1200 次迭代（约 50 秒/迭代） |
+| `--to-goal` 闭环：第 3 版、仅 SFT（各两个分片） | GPU 0–2 | 约 18% / 11% |
+| 队列 `v100_queue2.sh`（`queue2.txt`，`queue2.log`） | **只用 GPU 0/1**（`GPUS="0 1"`，11-30 起，给新方向留 GPU 2） | `sft_full_s1` 暂缓，移到 `queue_later.txt` |
+| 下载 Qwen3-VL-8B-Instruct（`logs/download_qwen3vl8b_v2.log`） | — | 约 12:45 完成 |
+
+已完成：v4a 原口径闭环、v4a 500 个 episode、基座与 v4a 的 `--to-goal` 闭环、训练集窗口诊断、v4a 学习曲线、v4b 原口径闭环。
 
 队列顺序（每卡至多 2 个任务；11-29 22:00 调整，用户同意）：
 0. **瓶颈诊断**（插到最前面）：训练集窗口诊断 `train_base_v100`、`train_v4a`（`--split train`，800 对）；v4a 学习曲线 `v4a_it600` / `it300` / `it900`（val 窗口诊断）；
@@ -339,8 +376,9 @@ v4a 的 CFS 比第 3 版低，原因全部是“分岔口停住”回升（6.0% 
 
 ## 7. 下一步（按优先级）
 
-1. **先停止在损失函数上迭代**（§5.10）。诊断结论是泛化受限：抬高上限的杠杆是反事实数据的多样性（更多分岔、指令与场景），
-   其次是减少记忆（增强、早停）；加容量或训练更久不会有帮助。先与用户确定研究点二的整体叙事与时间节点，再决定是否投入数据扩充。
+1. **主线：扩展反事实数据（§5.11）**。先跑 VLM 探针（val 上人写后缀的判别正确率）：通用 VLM 能可靠地把后缀对应到分支，
+   就用它生成与过滤合成后缀，先做约 3k 分支的小规模试点（早停约 300–600 次迭代），在 val 窗口诊断与 `--to-goal` 闭环上与只用真实分岔对比；
+   有效再扩大。探针不理想则改用模板后缀或直接做反事实 DAgger。停止在损失函数上迭代（§5.10）。
 2. **分岔闭环口径**：已改为 §5.9 的“分岔起点到终点”闭环（测地线、按 R2R 成功判定），原口径与放宽口径只作对照。
 3. **v4a 作为主方法**（停止修好、绑定持平；v4b 的 SPL 更低，没有理由选权重 3）。补消融“仅 SFT + 完整路线蒸馏”（单卡训练约 9 小时 + 评测约 9 小时），
    重做消融链（仅 SFT → + 分岔偏好 → + 共同阶段一致 → + 完整路线蒸馏），每一步都评测完整 episode（同一批 200 个）。
@@ -431,7 +469,10 @@ $LIGHTNAV_ENV/bin/python scripts/r2r_summary.py r2r_base r2r_<tag>              
 | `scripts/diagnose.py`、`diagnose_window.py` | t_f 处诊断、分岔窗口诊断 |
 | `scripts/policy_server.py` + `closed_loop.py` / `eval_r2r.py` | 模型端 + 分岔闭环 / 完整 episode 评测 |
 | `scripts/diag_summary.py`、`window_summary.py`、`closed_loop_compare.py`、`r2r_summary.py` | 汇总与成对检验 |
-| `scripts/v100_run.sh`、`v100_eval.sh`、`v100_eval_r2r.sh`、`v100_queue.sh`、`v100_v4.sh` | V100 实验流水线与排队 |
+| `scripts/v100_run.sh`、`v100_eval.sh`、`v100_eval_r2r.sh`、`v100_queue.sh`、`v100_v4.sh` | V100 实验流水线与排队（旧版） |
+| `scripts/v100_job.sh`、`v100_queue2.sh` | 队列第二版：单个任务（goal / fork / window / r2r / train）与每卡至多 2 个任务的排队 |
+| `scripts/closed_loop.py --to-goal`、`goal_compare.py` | 分岔起点到终点的闭环与汇总（§5.9） |
+| `scripts/mine_branches.py`、`render_branches.py`、`gen_suffix.py`、`vlm_probe.py`、`build_syn_pairs.py` | 扩展反事实数据流水线（§5.11） |
 | `scripts/check_dtype.py`、`check_render.py`、`check_backends.py`、`check_cached.py` | 数值、渲染、后端一致性检查 |
 | `scripts/setup_v100.sh`、`env/` | V100 环境搭建与精确依赖清单 |
 

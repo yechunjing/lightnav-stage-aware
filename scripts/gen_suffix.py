@@ -78,7 +78,13 @@ def main():
     ex_pool = [json.loads(l)["suffix_a"] for l in open(PAIRS / "train.jsonl")]
     ex_pool = [s for s in ex_pool if 5 <= len(s.split()) <= 30]
     out_path = root / f"suffix_gen{SH.suffix(a.shard)}.jsonl"
-    done = {(json.loads(l)["fork_id"], json.loads(l)["side"]) for l in open(out_path)} if out_path.exists() else set()
+    done, a_cache = set(), {}          # a_cache：同一决策点 (route_a, va) 的 A 分支只生成一次
+    if out_path.exists():
+        for l in open(out_path):
+            r = json.loads(l)
+            done.add((r["fork_id"], r["side"]))
+            if r["side"] == "a" and "akey" in r:
+                a_cache[r["akey"]] = r
 
     kw = {"dtype": torch.float16, "device_map": {"": 0}}
     if a.max_memory:
@@ -94,8 +100,12 @@ def main():
             prev, v = p["path_a"][va - 2], p["path_a"][va - 1]
             nxt = {"a": p["path_a"][va] if va < len(p["path_a"]) else None, "b": p["path_b"][vb] if vb < len(p["path_b"]) else None}
             d = np.load(root / f"{m['fork_id']}.npz")
+            akey = f"{p['route_a']}-v{va}"
             for side in ("a", "b"):
                 if (m["fork_id"], side) in done or nxt[side] is None:
+                    continue
+                if side == "a" and akey in a_cache:
+                    fo.write(json.dumps({**a_cache[akey], "fork_id": m["fork_id"]}, ensure_ascii=False) + "\n")
                     continue
                 turn, ang = turn_class(prev, v, nxt[side])
                 k = d[side].shape[0]
@@ -109,8 +119,11 @@ def main():
                 with torch.no_grad():
                     gen = model.generate(**inputs, max_new_tokens=a.max_new_tokens, do_sample=False, repetition_penalty=1.05)
                 s = proc.batch_decode(gen[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)[0].strip().strip('"').strip()
-                fo.write(json.dumps({"fork_id": m["fork_id"], "side": side, "turn": turn, "turn_deg": round(ang, 1),
-                                     "suffix": s}, ensure_ascii=False) + "\n")
+                rec = {"fork_id": m["fork_id"], "side": side, "turn": turn, "turn_deg": round(ang, 1), "suffix": s}
+                if side == "a":
+                    rec["akey"] = akey
+                    a_cache[akey] = rec
+                fo.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 fo.flush()
             if n % 20 == 0:
                 print(f"[{n + 1}/{len(meta)}] {time.time() - t0:.0f}s  {m['fork_id']}: {s[:100]}", flush=True)

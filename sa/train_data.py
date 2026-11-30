@@ -81,6 +81,24 @@ class ForkSet:
         return self._cache[path]
 
 
+class MixForkSet:
+    """多个 ForkSet 按权重混合抽样（如真实分岔 train + 合成分岔 train_syn）。frames() 按路径缓存，与来源无关。"""
+
+    def __init__(self, sets: list, weights: list[float], seed: int = 0):
+        assert len(sets) == len(weights) and sets
+        self.sets, self.weights = sets, [w / sum(weights) for w in weights]
+        self.rng = random.Random(seed + 7)
+
+    def __len__(self):
+        return sum(len(s) for s in self.sets)
+
+    def sample(self) -> Sample:
+        return self.rng.choices(self.sets, weights=self.weights)[0].sample()
+
+    def frames(self, path: str) -> np.ndarray:
+        return self.sets[0].frames(path)
+
+
 class FullRouteSet:
     """gen_full.py 的完整路线（起点 → 终点 → 停止）。sample() 返回 (路线记录, 指令, 决策步 t, 帧文件)。
 
