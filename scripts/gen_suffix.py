@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import math
 import random
@@ -67,6 +68,8 @@ def main():
     ap.add_argument("--shard", default="")
     ap.add_argument("--max-new-tokens", type=int, default=60)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--batch", type=int, default=8)
+    ap.add_argument("--skip-around", action="store_true", help="跳过 B 为掉头（|转角| > 135°）的分支")
     ap.add_argument("--max-memory", default="", help='如 "0:6GiB,1:6GiB,2:7GiB"：多卡切分（单卡放不下时）')
     a = ap.parse_args()
     from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
@@ -88,45 +91,73 @@ def main():
 
     kw = {"dtype": torch.float16, "device_map": {"": 0}}
     if a.max_memory:
-        kw.update(device_map="auto", max_memory={int(k): v for k, v in (x.split(":") for x in a.max_memory.split(","))})
+        kw.update(device_map="auto", max_memory={(k if k == "cpu" else int(k)): v for k, v in (x.split(":") for x in a.max_memory.split(","))})
     model = Qwen3VLForConditionalGeneration.from_pretrained(a.model, **kw).eval()
     proc = AutoProcessor.from_pretrained(a.model)
-    print(f"{len(meta)} branches, {len(done)} sides done", flush=True)
+    proc.tokenizer.padding_side = "left"
+
+    # 待生成任务；同一决策点 (route_a, va) 的 A 分支只生成一次，其余分支复制
+    tasks, copies = [], collections.defaultdict(list)
+    for m in meta:
+        p = pairs[m["pair_id"]]
+        va, vb = p["va"], p["vb"]
+        prev, v = p["path_a"][va - 2], p["path_a"][va - 1]
+        nxt = {"a": p["path_a"][va] if va < len(p["path_a"]) else None, "b": p["path_b"][vb] if vb < len(p["path_b"]) else None}
+        akey = f"{p['route_a']}-v{va}"
+        if a.skip_around and nxt["b"] is not None and turn_class(prev, v, nxt["b"])[0] == "around":
+            continue                                  # 掉头分支：真实分岔中仅 1–2%，合成中占 32%，且接近路口时不在视野内
+        for side in ("a", "b"):
+            if (m["fork_id"], side) in done or nxt[side] is None:
+                continue
+            if side == "a":
+                if akey in a_cache:
+                    copies[akey].append(m["fork_id"])
+                    continue
+                if akey in copies:                       # 已排入任务，等生成后复制
+                    copies[akey].append(m["fork_id"])
+                    continue
+                copies[akey] = []
+            turn, ang = turn_class(prev, v, nxt[side])
+            tasks.append({"fork_id": m["fork_id"], "side": side, "turn": turn, "turn_deg": round(ang, 1),
+                          "akey": akey if side == "a" else None})
+    print(f"{len(meta)} branches, {len(done)} sides done, {len(tasks)} generations to run (batch {a.batch})", flush=True)
+
+    def write_copies(fo, akey):
+        for fid in copies.pop(akey, []):
+            fo.write(json.dumps({**a_cache[akey], "fork_id": fid}, ensure_ascii=False) + "\n")
+
     t0 = time.time()
     with open(out_path, "a") as fo:
-        for n, m in enumerate(meta):
-            p = pairs[m["pair_id"]]
-            va, vb = p["va"], p["vb"]
-            prev, v = p["path_a"][va - 2], p["path_a"][va - 1]
-            nxt = {"a": p["path_a"][va] if va < len(p["path_a"]) else None, "b": p["path_b"][vb] if vb < len(p["path_b"]) else None}
-            d = np.load(root / f"{m['fork_id']}.npz")
-            akey = f"{p['route_a']}-v{va}"
-            for side in ("a", "b"):
-                if (m["fork_id"], side) in done or nxt[side] is None:
-                    continue
-                if side == "a" and akey in a_cache:
-                    fo.write(json.dumps({**a_cache[akey], "fork_id": m["fork_id"]}, ensure_ascii=False) + "\n")
-                    continue
-                turn, ang = turn_class(prev, v, nxt[side])
-                k = d[side].shape[0]
+        for akey in [k for k in copies if k in a_cache]:
+            write_copies(fo, akey)
+        for b0 in range(0, len(tasks), a.batch):
+            batch = tasks[b0:b0 + a.batch]
+            convs = []
+            for t in batch:
+                d = np.load(root / f"{t['fork_id']}.npz")
+                k = d[t["side"]].shape[0]
                 sel = np.unique(np.round(np.linspace(0, k - 1, a.frames)).astype(int))
-                rng = random.Random(f"{a.seed}-{m['fork_id']}-{side}")
+                rng = random.Random(f"{a.seed}-{t['fork_id']}-{t['side']}")
                 examples = "\n".join(f'- "{s}"' for s in rng.sample(ex_pool, a.n_examples))
-                text = PROMPT.format(turn=TURN_TEXT[turn], examples=examples)
-                content = [{"type": "image", "image": Image.fromarray(f)} for f in d[side][sel]] + [{"type": "text", "text": text}]
-                inputs = proc.apply_chat_template([{"role": "user", "content": content}], tokenize=True, add_generation_prompt=True,
-                                                  return_dict=True, return_tensors="pt").to(model.device)
-                with torch.no_grad():
-                    gen = model.generate(**inputs, max_new_tokens=a.max_new_tokens, do_sample=False, repetition_penalty=1.05)
-                s = proc.batch_decode(gen[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)[0].strip().strip('"').strip()
-                rec = {"fork_id": m["fork_id"], "side": side, "turn": turn, "turn_deg": round(ang, 1), "suffix": s}
-                if side == "a":
-                    rec["akey"] = akey
-                    a_cache[akey] = rec
+                text = PROMPT.format(turn=TURN_TEXT[t["turn"]], examples=examples)
+                content = [{"type": "image", "image": Image.fromarray(f)} for f in d[t["side"]][sel]] + [{"type": "text", "text": text}]
+                convs.append([{"role": "user", "content": content}])
+            inputs = proc.apply_chat_template(convs, tokenize=True, add_generation_prompt=True, padding=True,
+                                              return_dict=True, return_tensors="pt").to(model.device)
+            with torch.no_grad():
+                gen = model.generate(**inputs, max_new_tokens=a.max_new_tokens, do_sample=False, repetition_penalty=1.05)
+            outs = proc.batch_decode(gen[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+            for t, s in zip(batch, outs):
+                rec = {k: v for k, v in t.items() if v is not None}
+                rec["suffix"] = s.strip().strip('"').strip()
                 fo.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                fo.flush()
-            if n % 20 == 0:
-                print(f"[{n + 1}/{len(meta)}] {time.time() - t0:.0f}s  {m['fork_id']}: {s[:100]}", flush=True)
+                if t["side"] == "a":
+                    a_cache[t["akey"]] = rec
+                    write_copies(fo, t["akey"])
+            fo.flush()
+            if (b0 // a.batch) % 10 == 0:
+                print(f"[{b0 + len(batch)}/{len(tasks)}] {time.time() - t0:.0f}s  {batch[-1]['fork_id']}/{batch[-1]['side']}: "
+                      f"{outs[-1].strip()[:100]}", flush=True)
     print(f"done in {time.time() - t0:.0f}s", flush=True)
 
 

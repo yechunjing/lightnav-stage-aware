@@ -52,6 +52,7 @@ def main():
     ap.add_argument("--branches", default="", help="outputs/branches/<名称>（默认与 --split 相同）")
     ap.add_argument("--suffix-file", default="", help="gen_suffix.py 的输出；给出时用生成的后缀代替配对中的后缀")
     ap.add_argument("--shard", default="")
+    ap.add_argument("--batched", action="store_true", help="每个分岔的 4 个提示一次前向（单卡放得下时更快）")
     ap.add_argument("--frames", type=int, default=4, help="每条分支取几帧（从渲染的 K 帧中均匀取）")
     ap.add_argument("--instr", choices=["suffix", "full"], default="suffix")
     ap.add_argument("--limit", type=int, default=0)
@@ -81,11 +82,12 @@ def main():
     kw = {"dtype": torch.float16}
     if a.max_memory:
         kw["device_map"] = "auto"
-        kw["max_memory"] = {int(k): v for k, v in (x.split(":") for x in a.max_memory.split(","))}
+        kw["max_memory"] = {(k if k == "cpu" else int(k)): v for k, v in (x.split(":") for x in a.max_memory.split(","))}
     else:
         kw["device_map"] = {"": 0}
     model = Qwen3VLForConditionalGeneration.from_pretrained(a.model, **kw).eval()
     proc = AutoProcessor.from_pretrained(a.model)
+    proc.tokenizer.padding_side = "left"
     tid = [proc.tokenizer.convert_tokens_to_ids(t) for t in ("1", "2")]
     print(f"model loaded; token ids for 1/2: {tid}; {len(meta)} forks, {len(done)} done", flush=True)
 
@@ -113,9 +115,24 @@ def main():
                 p = pairs[m["pair_id"]]
                 instr = {"a": p["suffix_a"], "b": p["suffix_b"]} if a.instr == "suffix" else {"a": p["instr_a"], "b": p["instr_b"]}
             rec = {"fork_id": m["fork_id"], "pair_id": m["pair_id"], "len_after_v": m["len_after_v"], "instr": instr}
+            if a.batched:                                       # 4 个提示一次前向（左侧填充，取最后位置）
+                what = "remaining part" if a.instr == "suffix" else "full text"
+                convs = [build_messages(fa, fb, instr["a"], what), build_messages(fb, fa, instr["a"], what),
+                         build_messages(fa, fb, instr["b"], what), build_messages(fb, fa, instr["b"], what)]
+                inputs = proc.apply_chat_template(convs, tokenize=True, add_generation_prompt=True, padding=True,
+                                                  return_dict=True, return_tensors="pt").to(model.device)
+                with torch.no_grad():
+                    lg = model(**inputs).logits[:, -1].float()
+                assert torch.isfinite(lg).all()
+                dd = (lg[:, tid[0]] - lg[:, tid[1]]).tolist()
+                ntok = int(inputs["input_ids"].shape[1])
+                pre = {"a": (dd[0], dd[1]), "b": (dd[2], dd[3])}
             for which in ("a", "b"):
-                d1, ntok = logit_diff(fa, fb, instr[which])     # 路线 1 = A：>0 表示选 A
-                d2, _ = logit_diff(fb, fa, instr[which])        # 路线 1 = B：<0 表示选 A
+                if a.batched:
+                    d1, d2 = pre[which]
+                else:
+                    d1, ntok = logit_diff(fa, fb, instr[which])     # 路线 1 = A：>0 表示选 A
+                    d2, _ = logit_diff(fb, fa, instr[which])        # 路线 1 = B：<0 表示选 A
                 score_a = 0.5 * (d1 - d2)                        # >0：偏向 A（两种顺序平均）
                 rec[which] = {"d_order1": round(d1, 3), "d_order2": round(d2, 3), "score_a": round(score_a, 3),
                               "correct": (score_a > 0) == (which == "a")}

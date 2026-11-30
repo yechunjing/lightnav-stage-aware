@@ -342,8 +342,23 @@ v4a 的 CFS 比第 3 版低，原因全部是“分岔口停住”回升（6.0% 
    （`sa/train_data.MixForkSet`；完整路线蒸馏仍用 train）。
 6. 之后：分岔处的反事实 DAgger（针对闭环 PDR 与走过头）。
 
-**状态**（11-30 12:00）：Qwen3-VL-8B-Instruct（ModelScope）用官方 CLI 下载失败但返回成功（4 个权重文件损坏，耽误约 1.5 小时），
-改用 `tools_venv/download_ms.py`（分块并行 + SHA-256 校验）重下，机器总带宽约 5 MB/s。下完后先跑探针。
+**VLM 探针结果**（11-30 14:30，`outputs/diag/vlm_probe_qwen3vl8b_suffix_f4.jsonl`；Qwen3-VL-8B，每支 4 帧，人写后缀，两种顺序平均）：
+- 651 个分岔：双向正确 69.3%、单次 83.2%；两种呈现顺序结论一致仅 72.6%（位置偏好强，必须平均）。
+  按后缀方向词：相反 82.9%（76）、一条有 70.8%（308）、只靠地标 63.7%（267）。567 个可区分分岔上 71.6%。
+- 置信度：|score| ≥ 2 覆盖 78%、正确 89.2%；≥ 3 覆盖 69%、正确 91.8%。
+- 高置信度判错的样例三类都有：VLM 自身错误；人写后缀本身不可区分（如 “and wait.” vs “Wait here.”）；后缀描述了 v 之前的路段
+  （覆盖分支边的子指令可能在 v 之前开始）。
+- 含义：通用 8B VLM 即使看到两条分支走下去的画面，双向正确率也只有约 70%；val 基准中有一部分配对本身不可区分，
+  LightNav 在 0.75 m 处的 67% 离实际可达上限可能不远。VLM 作为判别器高置信度时约 90% 准，可用于过滤生成后缀。
+
+**试点**（11-30 下午起；用户同意暂停 GPU 2 上第 3 版与仅 SFT 的 `--to-goal` 分片 1/2，续跑命令在 `queue_later.txt`）：
+- 合成分支的转向分布与真实分岔差别大：掉头 32%（真实 1–2%）、直行 5%（真实 31%）。**试点剔除掉头分支**（`gen_suffix.py --skip-around`），
+  剩约 7,300 条分支、10,854 个配对（`outputs/pairs/train_syn.jsonl`，渲染用占位；判别后覆盖为最终配对）。直行偏少的问题待后续加权平衡。
+- 生成：`gen_suffix.py --batch 8`（GPU 2，整卡），约 0.57 秒/条，11,604 条，约 17:00 完成。样例：
+  “Turn left into the bedroom. Proceed to the window and stop beside the bench underneath it.”
+- 中性历史与标签：`gen_neutral.py --split train_syn --all-steps --shard i/3`（新增按场景分片）。`ForkSet` 只保留配对文件中存在的配对。
+- 判别：`vlm_probe.py --branches train_syn_raw --suffix-file … --batched`，过滤阈值待定（约 |score| ≥ 2）。
+- 训练对照：`sft_full`（只用真实分岔，SFT + L_anchor + 完整路线蒸馏）vs 同配置 + `--split train,train_syn`（等权混合）。
 
 ---
 

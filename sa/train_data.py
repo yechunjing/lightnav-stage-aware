@@ -52,6 +52,9 @@ class ForkSet:
         pairs = {json.loads(l)["pair_id"]: json.loads(l) for l in open(PAIRS / f"{split}.jsonl")}
         self.forks = [json.loads(l) for l in open(self.root / "forks.jsonl")]
         self.forks = [f for f in self.forks if f["t_f"] <= max_tf]
+        for f in self.forks:                       # 只保留配对文件中仍存在的配对（合成数据经判别过滤后）
+            f["pair_ids"] = [x for x in f["pair_ids"] if x in pairs]
+        self.forks = [f for f in self.forks if f["pair_ids"]]
         for f in self.forks:
             assert f.get("t_first", 0) == 0, "steps 需从第 0 步开始（gen_neutral.py --all-steps）"
         if fork_step == "window":

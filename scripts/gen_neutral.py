@@ -39,7 +39,9 @@ def main():
     ap.add_argument("--split", default="val_unseen")
     ap.add_argument("--all-steps", action="store_true",
                     help="保存第 0 步起的全部标签（训练用：共同阶段一致性也取自同一套历史）；w_a / w_b 仍只存 t ≥ t_f − 3")
+    ap.add_argument("--shard", default="", help="i/n：按场景分片（输出 forks.shard{i}of{n}.jsonl，之后合并为 forks.jsonl）")
     a = ap.parse_args()
+    from sa import shard as SH
     out = OUT / "forks" / f"{a.split}_neutral"
     (out / "frames").mkdir(parents=True, exist_ok=True)
     forks = G.load_forks(a.split)
@@ -49,7 +51,8 @@ def main():
     rvq = RVQ()
     records, skipped, t0 = [], collections.Counter(), time.time()
 
-    for scene, gs in groups.items():
+    for scene in SH.take(sorted(groups), a.shard):
+        gs = groups[scene]
         sim = HU.make_sim(scene, depth=True)
         for (ra, va), fs in gs.items():
             f0 = fs[0]
@@ -129,7 +132,7 @@ def main():
                   f"({time.time() - t0:.0f}s)", flush=True)
         sim.close()
 
-    with open(out / "forks.jsonl", "w") as fo:
+    with open(out / f"forks{SH.suffix(a.shard)}.jsonl", "w") as fo:
         for r in records:
             fo.write(json.dumps(r) + "\n")
     gap = [r["t_v"] - r["t_f"] for r in records]
@@ -137,7 +140,7 @@ def main():
                "pairs": int(sum(len(r["pair_ids"]) for r in records)),
                "t_v_minus_t_f": {"median": float(np.median(gap)), "p10": float(np.percentile(gap, 10)),
                                  "p90": float(np.percentile(gap, 90))}}
-    json.dump(summary, open(out / "summary.json", "w"), indent=1)
+    json.dump(summary, open(out / f"summary{SH.suffix(a.shard)}.json", "w"), indent=1)
     print(json.dumps(summary, indent=1))
 
 
