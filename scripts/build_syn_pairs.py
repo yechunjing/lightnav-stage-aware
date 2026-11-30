@@ -25,7 +25,7 @@ from sa.paths import OUT, PAIRS    # noqa: E402
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--raw", default="train_syn_raw")
-    ap.add_argument("--judge", default="qwen3vl8b_syn", help="vlm_probe.py 的 tag（outputs/diag/vlm_probe_<tag>*.jsonl）")
+    ap.add_argument("--judge", default="qwen3vl8b_syn", help="vlm_probe.py 的 tag（outputs/diag/vlm_probe_<tag>*.jsonl）；none = 不过滤")
     ap.add_argument("--out", default="train_syn")
     ap.add_argument("--margin", type=float, default=1.0)
     a = ap.parse_args()
@@ -36,13 +36,17 @@ def main():
             r = json.loads(l)
             gen[(r["fork_id"], r["side"])] = r
     judge = {}
-    for f in glob.glob(str(OUT / "diag" / f"vlm_probe_{a.judge}*.jsonl")):
+    for f in ([] if a.judge == "none" else glob.glob(str(OUT / "diag" / f"vlm_probe_{a.judge}*.jsonl"))):
         for l in open(f):
             r = json.loads(l)
             judge[r["fork_id"]] = r
     stat = collections.Counter()
     keep = set()
+    if a.judge == "none":                       # 不过滤：两条分支都有生成后缀、且 B 不是掉头
+        keep = {fid for (fid, side), r in gen.items() if side == "b" and r["turn"] != "around" and (fid, "a") in gen}
     for fid, r in judge.items():
+        if gen.get((fid, "b"), {}).get("turn") == "around":
+            continue
         stat["judged"] += 1
         ok = r["both"] and abs(r["a"]["score_a"]) >= a.margin and abs(r["b"]["score_a"]) >= a.margin
         if ok:
@@ -57,7 +61,7 @@ def main():
             sa_, sb_ = gen[(fid, "a")]["suffix"], gen[(fid, "b")]["suffix"]
             p.update(split=a.out, suffix_a=sa_, suffix_b=sb_, instr_a=F.join(p["prefix"], sa_), instr_b=F.join(p["prefix"], sb_),
                      suffix_a_human=p["suffix_a"], turn_a=gen[(fid, "a")]["turn"], turn_b=gen[(fid, "b")]["turn"],
-                     judge_score=[judge[fid]["a"]["score_a"], judge[fid]["b"]["score_a"]])
+                     judge_score=[judge[fid]["a"]["score_a"], judge[fid]["b"]["score_a"]] if fid in judge else None)
             fo.write(json.dumps(p, ensure_ascii=False) + "\n")
             stat["pairs"] += 1
     print(json.dumps(dict(stat), indent=1))
