@@ -28,6 +28,7 @@ while true; do
       free=$(nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits | awk -F', ' -v i="$g" '$1==i {print $2}')
       if [ "$(jobs_on_gpu "$g")" -lt "$MAX_PER_GPU" ] && [ "${free:-0}" -ge "$NEED_MB" ]; then
         port=$((PORT0 + n)); n=$((n + 1))
+        while ss -ltnH 2>/dev/null | awk '{print $4}' | grep -q ":$port\$"; do port=$((PORT0 + n)); n=$((n + 1)); done   # 跳过已占用端口（队列重启后计数从头开始）
         # shellcheck disable=SC2086
         nohup setsid bash scripts/v100_job.sh "$g" "$port" "$kind" "$tag" "$lora" $extra > /dev/null 2>&1 < /dev/null &
         echo "$line" >> "$DONE"; log "launched [$line] on GPU $g（free ${free} MiB，端口 $port）"; launched=1
