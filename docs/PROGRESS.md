@@ -390,6 +390,18 @@ v4a 的 CFS 比第 3 版低，原因全部是“分岔口停住”回升（6.0% 
   剩余空间在**闭环执行**：v4a 的 `--to-goal` 配对可区分成功只有 48.0%，而离线绑定 66–78%，差距来自提前偏离、走过头与停错位置。
   下一步：分岔处的反事实 DAgger（在策略纠错）。不过滤组的闭环与完整 episode 评测移到 `queue_later.txt`；过滤组的保留，用于检查合成数据对停止行为的影响。
 
+### 5.12 反事实 DAgger（12-01 起，进行中）
+
+- 采集：`closed_loop.py --record`（隐含 `--to-goal`）。用 v4a 在 train 分岔上从 t_f − 5 出发、按两条指令各自执行到停止；
+  每一步记录观测，并在策略**实际到达的位姿**上计算朝该指令分支的专家标签（纯追踪 10 步轨迹 → RVQ 码、可行点、目标点；剩余 < 半步为停止）
+  与到参考折线的偏离 dev。专家自检：8 次执行全部成功，dev ≤ 0.09 m，每次只有最后一步为停止标签。
+- 规模：2,426 个 train 分岔（每个无序路线对一个）中随机 600 个（`outputs/dagger/cases_600.txt`），1,200 次执行，约 5.4 万步，分 3 片
+  （队列 `dagger dagger_v4a … i/3`）。画面在 `outputs/dagger/train_dagger_v4a/`，标签在 `outputs/closed_loop/train_goal_dagger_v4a.shard*of3.jsonl`。
+- 训练：`v4a_dag` = v4a 配方 + `--w-dagger 1`（DaggerSet：dev ≤ 2 m 的状态，SFT：可行点 3×3 邻域 + l0 + l1 + l2）。
+  三片采完后由 `logs/run_dagger_marker.sh` 创建 `outputs/dagger/dagger_v4a.collected`，队列中的训练随即可以启动；训练后自动追加评测。
+- 评测重点：`--to-goal` 闭环（配对可区分成功、PDR、走过头）与完整 episode。
+- 其他修复（12-01）：队列重启后端口编号从头开始，与仍在运行的任务冲突，`goal v4a_s1 0/2` 因此失败，已重排并修复（跳过已占用端口）。
+
 ---
 
 ## 6. 正在运行的任务（2026-11-30 12:00）
