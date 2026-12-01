@@ -57,7 +57,7 @@ case $KIND in
     CK=$SA_WS/stage_aware/outputs/train/$TAG/lora_1200.pt
     [ -f "$CK" ] || { log "没有 lora_1200.pt，不追加评测"; exit 1; }
     Q=${QUEUE:-$SA_WS/queue2.txt}
-    printf '%s\n' "window $TAG $CK" "r2r $TAG $CK" "goal $TAG $CK 0/2" "goal $TAG $CK 1/2" >> "$Q"
+    printf '%s\n' "window $TAG $CK --skip-suffix" "goal $TAG $CK 0/2" "goal $TAG $CK 1/2" "r2r $TAG $CK" >> "$Q"
     log "checkpoint $CK；已追加评测到 $Q" ;;
   *) log "未知类型 $KIND"; exit 1 ;;
 esac
