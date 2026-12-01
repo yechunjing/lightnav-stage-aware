@@ -19,6 +19,11 @@ CFS = 两次执行均进入对应分支的配对比例；PDR = 到达 v（1.0 m 
 --to-goal（2026-11-29）：进入分支后不结束，继续执行到策略停止或 200 步，按 R2R 口径判定：结束时到该指令终点的测地线距离
 < 3 m 为成功（success）；同时离另一条指令的终点 ≥ 3 m 为可区分的成功（disc_success）。配对成功 = 两条指令都成功。
 动机：78% 的分岔有一支在 v 之后 < 3 m 就到终点，原 CFS 会把“停在自己终点附近”判为失败。结果写到 tag 前加 goal_ 的文件。
+
+--record（2026-12-01，反事实 DAgger 的数据采集；隐含 --to-goal）：执行时记录每一步的观测，并在策略实际到达的位姿上
+计算专家标签（朝该指令对应分支的参考折线：纯追踪 10 步轨迹 → RVQ 码、可行点、目标点；剩余路程 < 半步时为停止），
+以及到参考折线的偏离 dev。画面写到 outputs/dagger/<split>_<tag>/<fork_id>_<a|b>.npz（rgb、pose），
+标签写在每次执行记录的 "rec" 字段：{"file", "hist", "t0", "labels": [...]}；第 k 个标签对应视频 hist[:t0] + rgb[:k+1]。
 """
 
 from __future__ import annotations
@@ -40,6 +45,8 @@ from sa import expert as E                 # noqa: E402
 from sa import habitat_utils as HU         # noqa: E402
 from sa import wire                        # noqa: E402
 from sa.paths import OUT, PAIRS            # noqa: E402
+
+DAGGER_SEARCH = (1.0, 3.0)   # 专家投影的进度窗口（向后、向前，m）
 
 DT, LIN, ANG = 0.1, (0.0, 2.5), (-300.0, 300.0)
 MIN_LIN, MIN_ANG = 0.01, 0.5
@@ -79,6 +86,10 @@ class VelocityAgent:
         st.position = np.asarray(xyz, dtype=np.float32)
         st.rotation = HU.quat_from_phi(phi)
         self.sim.get_agent(0).set_state(st, reset_sensors=True)
+
+    def observe_full(self) -> dict:
+        obs = self.sim.get_sensor_observations()
+        return {"rgb": np.ascontiguousarray(obs["rgb"][..., :3]), "depth": obs.get("depth")}
 
     def observe(self) -> np.ndarray:
         return np.ascontiguousarray(self.sim.get_sensor_observations()["rgb"][..., :3])
@@ -139,6 +150,32 @@ def seg_dist(p, pts) -> float:
     return best
 
 
+def expert_label(sim, poly, p, phi, s_prev, depth, goal, rvq):
+    """策略实际位姿上的专家标签（朝 poly 的终点）。返回 (标签 dict, 新进度 s)。"""
+    q = np.array([p[0], p[2]])
+    if s_prev is None:
+        s = float(np.argmin([np.linalg.norm(poly.at(t) - q) for t in np.arange(0, poly.length, 0.05)]) * 0.05)
+    else:
+        s = poly.project(q, s_prev, back=DAGGER_SEARCH[0], ahead=DAGGER_SEARCH[1])
+    pose = E.Pose(q, phi, s)
+    remain = poly.length - s
+    pf = sim.pathfinder
+
+    def cons(p_old, p_new, s_):
+        y_ = poly.height_at(s_)
+        r = pf.try_step(np.array([p_old[0], y_, p_old[1]], dtype=np.float32), np.array([p_new[0], y_, p_new[1]], dtype=np.float32))
+        r = np.asarray(r, dtype=float)
+        return r[[0, 2]] if np.all(np.isfinite(r)) else p_new
+    if remain < E.STEP * 0.5:
+        codes, apos = list(rvq.stop_codes), E.APOS_STOP
+    else:
+        codes = [int(c) for c in rvq.encode(E.local_traj(pose, E.rollout(poly, pose, E.HORIZON, cons)))[0]]
+        apos = E.apos_label(poly, pose, float(p[1]), depth)
+    lab = {"codes": codes, "apos": int(apos), "opos": int(E.opos_label(q, phi, float(p[1]), goal, depth)),
+           "dev": round(float(np.linalg.norm(poly.at(s) - q)), 3), "remain": round(float(remain), 3), "s": round(float(s), 3)}
+    return lab, s
+
+
 def truncate(pts, length):
     seg = np.linalg.norm(np.diff(pts[:, [0, 2]], axis=0), axis=1)
     cum = np.concatenate([[0.0], np.cumsum(seg)])
@@ -147,7 +184,8 @@ def truncate(pts, length):
 
 
 def run_episode(sim, agent, conn, f, pair, which, shared, nodes, t0, frames_path, polys, branches,
-                to_goal=False, goals=None, max_steps=MAX_STEPS):
+                to_goal=False, goals=None, max_steps=MAX_STEPS, record=None):
+    """record：None 或 {"dir": Path, "rvq": RVQ}（--record 模式）。"""
     commit = {k: min(COMMIT, 0.8 * float(np.linalg.norm(np.diff(b[:, [0, 2]], axis=0), axis=1).sum()))
               for k, b in branches.items()}
     pose_arr = np.load(frames_path)["pose"]
@@ -162,6 +200,7 @@ def run_episode(sim, agent, conn, f, pair, which, shared, nodes, t0, frames_path
     reached_v, max_dev_pre_v, entered, entered_node, stopped = None, 0.0, None, None, False
     entered_step, min_own = None, float("inf")
     s_exp = None
+    rec_rgb, rec_lab, s_lab = [], [], None
     for k in range(max_steps):
         p, phi = agent.pose()
         traj.append([*p.tolist(), phi])
@@ -185,8 +224,15 @@ def run_episode(sim, agent, conn, f, pair, which, shared, nodes, t0, frames_path
                 break
         if to_goal:
             min_own = min(min_own, geodesic_distance(sim, p, goals[which]))
+        rgb_now = None
+        if record is not None:
+            ob = agent.observe_full()
+            lab, s_lab = expert_label(sim, polys[which], p, phi, s_lab, ob["depth"], goals[which], record["rvq"])
+            rec_rgb.append(ob["rgb"])
+            rec_lab.append(lab)
+            rgb_now = ob["rgb"]
         if conn is not None:
-            wire.send(conn, {"cmd": "step"}, {"rgb": agent.observe()})
+            wire.send(conn, {"cmd": "step"}, {"rgb": rgb_now if rgb_now is not None else agent.observe()})
             h, _ = wire.recv(conn)
             texts.append(h["text"])
             lin, ang = h["cmd"]["linear_velocity"], h["cmd"]["angular_velocity"]
@@ -216,6 +262,10 @@ def run_episode(sim, agent, conn, f, pair, which, shared, nodes, t0, frames_path
         goal_rec = {"d_goal_own": round(d_own, 3), "d_goal_other": round(d_oth, 3), "success": d_own < SUCCESS,
                     "disc_success": d_own < SUCCESS and d_oth >= SUCCESS, "oracle": min(min_own, d_own) < SUCCESS,
                     "entered_step": entered_step, "hit_cap": not stopped and len(traj) - 1 >= max_steps}
+    if record is not None and rec_rgb:
+        name = f"{f['fork_id']}_{which}.npz"
+        np.savez_compressed(record["dir"] / name, rgb=np.stack(rec_rgb), pose=np.array(traj[: len(rec_rgb)], dtype=np.float32))
+        goal_rec["rec"] = {"file": str(record["dir"] / name), "hist": str(frames_path), "t0": int(t0), "labels": rec_lab}
     return {"which": which, "entered": entered, "correct": entered == which, "entered_node": entered_node,
             **goal_rec, "reached_v": reached_v,
             "max_dev_pre_v": round(max_dev_pre_v, 3), "premature": max_dev_pre_v > DEV,
@@ -233,16 +283,29 @@ def main():
     ap.add_argument("--shard", default="", help="i/n：只跑第 i 个连续分片（多卡并行，每片配一个 policy_server）")
     ap.add_argument("--to-goal", action="store_true", help="执行到策略停止，按到终点的测地线距离判定（见文件头）")
     ap.add_argument("--max-steps", type=int, default=0, help="默认 60；--to-goal 时 200")
+    ap.add_argument("--record", action="store_true", help="采集 DAgger 数据（隐含 --to-goal，见文件头）")
+    ap.add_argument("--cases", default="", help="只跑该文件中列出的 fork_id（每行一个；DAgger 抽样用）")
     a = ap.parse_args()
+    if a.record:
+        a.to_goal = True
     max_steps = a.max_steps or (GOAL_MAX_STEPS if a.to_goal else MAX_STEPS)
 
     cases = select_cases(a.split)
+    if a.cases:
+        keep = set(open(a.cases).read().split())
+        cases = [c for c in cases if c[0]["fork_id"] in keep]
     if a.limit:
         cases = cases[: a.limit]
     from sa import shard as SH
     cases = SH.take(cases, a.shard)
     out = OUT / "closed_loop" / f"{a.split}_{'goal_' if a.to_goal else ''}{a.tag or a.policy}{SH.suffix(a.shard)}.jsonl"
     out.parent.mkdir(parents=True, exist_ok=True)
+    record = None
+    if a.record:
+        from sa.rvq import RVQ
+        rdir = OUT / "dagger" / f"{a.split}_{a.tag or a.policy}"
+        rdir.mkdir(parents=True, exist_ok=True)
+        record = {"dir": rdir, "rvq": RVQ()}
     done = {json.loads(l)["fork_id"] for l in open(out)} if out.exists() else set()
     print(f"{len(cases)} cases, {len(done)} done", flush=True)
 
@@ -265,7 +328,7 @@ def main():
             if f["scene"] != cur_scene:
                 if sim is not None:
                     sim.close()
-                sim = HU.make_sim(f["scene"], depth=False)
+                sim = HU.make_sim(f["scene"], depth=a.record)
                 agent = VelocityAgent(sim)
                 cur_scene = f["scene"]
             ptsA, idxA = HU.route_polyline(sim, pair["path_a"])
@@ -280,7 +343,7 @@ def main():
             frames_path = OUT / "forks" / a.split / f["frames"]
             goals = {"a": f["goal_a"], "b": f["goal_b"]}
             runs = [run_episode(sim, agent, conn, f, pair, w, shared, nodes, t0, frames_path, polys, branches,
-                                a.to_goal, goals, max_steps) for w in ("a", "b")]
+                                a.to_goal, goals, max_steps, record) for w in ("a", "b")]
             rec = {"fork_id": f["fork_id"], "pair_id": pair["pair_id"], "t0": t0, "t_f": f["t_f"],
                    "angle": f["angle"], "suffix_b_whole": pair["suffix_b_whole"],
                    "cfs": all(r["correct"] for r in runs), "runs": runs}

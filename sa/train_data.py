@@ -102,6 +102,58 @@ class MixForkSet:
         return self.sets[0].frames(path)
 
 
+class DaggerSet:
+    """反事实 DAgger 数据（closed_loop.py --record）：策略在分岔附近实际到达的状态 + 朝指令对应分支的专家标签。
+
+    sample() → dict(video_parts=(hist, t0, rec, k), instr, ans, dev)；视频 = hist 的前 t0 帧 + rec 的前 k+1 帧。
+    max_dev：偏离参考折线超过该值的状态丢弃（专家标签不可靠）。"""
+
+    def __init__(self, files: list[str], pair_splits: list[str], max_dev: float = 2.0, seed: int = 0):
+        pairs = {}
+        for sp in pair_splits:
+            for l in open(PAIRS / f"{sp}.jsonl"):
+                r = json.loads(l)
+                pairs[r["pair_id"]] = r
+        self.items, n_all = [], 0
+        for fn in files:
+            for l in open(fn):
+                row = json.loads(l)
+                p = pairs[row["pair_id"]]
+                for x in row["runs"]:
+                    rec = x.get("rec")
+                    if not rec:
+                        continue
+                    instr = p["instr_a"] if x["which"] == "a" else p["instr_b"]
+                    for k, lab in enumerate(rec["labels"]):
+                        n_all += 1
+                        if lab["dev"] <= max_dev:
+                            self.items.append((rec["hist"], rec["t0"], rec["file"], k, instr, lab))
+        self.n_all = n_all
+        self.rng = random.Random(seed + 29)
+        self._cache: collections.OrderedDict = collections.OrderedDict()
+
+    def __len__(self):
+        return len(self.items)
+
+    def sample(self) -> dict:
+        hist, t0, rec, k, instr, lab = self.rng.choice(self.items)
+        c = lab["codes"]
+        return {"parts": (hist, t0, rec, k), "instr": instr, "dev": lab["dev"],
+                "ans": {"apos": lab["apos"], "opos": lab["opos"], "act_l0": c[0], "act_l1": c[1], "act_l2": c[2]}}
+
+    def _load(self, path):
+        if path not in self._cache:
+            self._cache[path] = np.load(path)["rgb"]
+            if len(self._cache) > 32:
+                self._cache.popitem(last=False)
+        self._cache.move_to_end(path)
+        return self._cache[path]
+
+    def video(self, parts) -> list:
+        hist, t0, rec, k = parts
+        return list(self._load(hist)[:t0]) + list(self._load(rec)[: k + 1])
+
+
 class FullRouteSet:
     """gen_full.py 的完整路线（起点 → 终点 → 停止）。sample() 返回 (路线记录, 指令, 决策步 t, 帧文件)。
 

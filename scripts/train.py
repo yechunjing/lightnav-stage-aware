@@ -32,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sa import lightnav_model as M          # noqa: E402
 from sa import lora as L                    # noqa: E402
 from sa.paths import OUT                    # noqa: E402
-from sa.train_data import ForkSet, FullRouteSet, MixForkSet, answer, neighbours   # noqa: E402
+from sa.train_data import DaggerSet, ForkSet, FullRouteSet, MixForkSet, answer, neighbours   # noqa: E402
 
 G_POS = [0, 2, 3, 4]       # apos, l0, l1, l2
 
@@ -54,6 +54,9 @@ def main():
     ap.add_argument("--w-anchor", type=float, default=1.0)
     ap.add_argument("--w-full-anchor", type=float, default=0.0,
                     help="完整路线（含接近终点与停止步）上向基座蒸馏的权重（第 4 版；需要 gen_full.py 的数据）")
+    ap.add_argument("--w-dagger", type=float, default=0.0, help="反事实 DAgger 状态上的 SFT 权重（需 --dagger）")
+    ap.add_argument("--dagger", default="", help="closed_loop.py --record 的结果文件（glob，可逗号分隔多个）")
+    ap.add_argument("--dagger-max-dev", type=float, default=2.0)
     ap.add_argument("--full-tail", type=int, default=15)
     ap.add_argument("--full-tail-prob", type=float, default=0.5)
     ap.add_argument("--margin", type=float, default=1.0)
@@ -88,6 +91,12 @@ def main():
         data = MixForkSet(sets, w, seed=a.seed)
         print("fork sets: " + ", ".join(f"{sp} {len(st)} (w {x})" for sp, st, x in zip(splits, sets, w)), flush=True)
     full = FullRouteSet(splits[0], tail=a.full_tail, tail_prob=a.full_tail_prob, seed=a.seed) if a.w_full_anchor > 0 else None
+    dag = None
+    if a.w_dagger > 0:
+        import glob as _glob
+        files = sorted(f for g in a.dagger.split(",") for f in _glob.glob(g))
+        dag = DaggerSet(files, pair_splits=splits, max_dev=a.dagger_max_dev, seed=a.seed)
+        print(f"dagger: {len(files)} files, {len(dag)} / {dag.n_all} states (dev ≤ {a.dagger_max_dev})", flush=True)
     engine, bundle = M.load_engine("hf")
     model = bundle.model
     names = L.add_lora(model, r=a.rank, alpha=a.alpha, dropout=a.dropout)
@@ -193,6 +202,16 @@ def main():
                 scaler.scale(a.w_full_anchor * klF / a.accum).backward()
                 add("full_anchor_kl", klF.item())
                 add("full_tail", float(len(r["steps"]) - t <= a.full_tail))
+            # ---- 反事实 DAgger：策略自己到达的状态上，朝指令对应分支的专家动作（SFT，可行点 3×3 邻域 + l0 + l1 + l2）
+            if dag is not None:
+                d = dag.sample()
+                videoD = M.frames_to_tensor(dag.video(d["parts"]), bundle)
+                lpD, tokD = answer_lp(videoD, d["instr"], d["ans"])
+                softD = torch.logsumexp(lpD[0, apos_id[neighbours(d["ans"]["apos"])]], 0)
+                nllD = -torch.stack([softD, tokD[2], tokD[3], tokD[4]]).mean()
+                scaler.scale(a.w_dagger * nllD / a.accum).backward()
+                add("dagger_nll", nllD.item())
+                add("dagger_stop", float(d["ans"]["apos"] == 1299))
             add("t_f", s.t_f)
             add("t_w_minus_tf", s.t_w - s.t_f)
 
