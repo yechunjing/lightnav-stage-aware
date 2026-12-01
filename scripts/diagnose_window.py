@@ -37,6 +37,7 @@ def main():
     ap.add_argument("--lora", default="")
     ap.add_argument("--constrained", action="store_true", help="按位置约束解码（每个位置只允许对应类别的 token）")
     ap.add_argument("--tag", required=True)
+    ap.add_argument("--skip-suffix", action="store_true", help="不评测“只给后缀”的输入（速度约快一倍）")
     ap.add_argument("--shard", default="", help="i/n：只跑第 i 个连续分片（多卡并行）")
     a = ap.parse_args()
 
@@ -106,9 +107,10 @@ def main():
                     "t": t, "dist_v": st["dist_v"], "div": st["div"], "after_tf": t >= f["t_f"],
                     "full": {"A": at_step(video, p["instr_a"], st, st["opos_a"]),
                              "B": at_step(video, p["instr_b"], st, st["opos_b"])},
-                    "suffix": {"A": at_step(video, p["suffix_a"], st, st["opos_a"]),
-                               "B": at_step(video, p["suffix_b"], st, st["opos_b"])},
                 })
+                if not a.skip_suffix:                  # 只给后缀的输入（诊断用；训练版本比较只用 full）
+                    rows[-1]["suffix"] = {"A": at_step(video, p["suffix_a"], st, st["opos_a"]),
+                                          "B": at_step(video, p["suffix_b"], st, st["opos_b"])}
             fo.write(json.dumps({"pair_id": p["pair_id"], "fork_id": f["fork_id"], "t_f": f["t_f"], "t_v": f["t_v"],
                                  "angle": f["angle"], "suffix_a": p["suffix_a"], "suffix_b": p["suffix_b"],
                                  "suffix_b_whole": p["suffix_b_whole"], "steps": rows}) + "\n")

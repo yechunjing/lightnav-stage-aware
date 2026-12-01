@@ -62,7 +62,7 @@ def main():
             for key in ("full", "suffix"):
                 for c in ("all", "opposite", "one", "none"):
                     items = [s[key] for r in rows for s in r["steps"]
-                             if bucket(s["dist_v"]) == b and (c == "all" or cls[r["pair_id"]] == c)]
+                             if key in s and bucket(s["dist_v"]) == b and (c == "all" or cls[r["pair_id"]] == c)]
                     m = metrics(items)
                     if m:
                         print(f"{b:16s}{key:8s}{c:10s}{m[0]:6d}{m[1]:14.1f}{m[2]:10.1f}{m[3]:10.1f}")
