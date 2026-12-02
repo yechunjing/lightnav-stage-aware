@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -76,31 +77,47 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
 
+    # 多卡（torchrun）：每卡各取一部分样本，优化器更新前对 LoRA 梯度求和（不用 DDP 包装：
+    # 每个样本有多次前向后才反传）。总样本数仍为 accum，梯度除以 accum，与单卡语义相同。
+    world, rank = int(os.environ.get("WORLD_SIZE", "1")), int(os.environ.get("RANK", "0"))
+    if world > 1:
+        import torch.distributed as dist
+        torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+        dist.init_process_group("nccl")
+    is_main = rank == 0
+    n_local = len(range(rank, a.accum, world))              # 本卡每次迭代的样本数
+    dseed = a.seed + 1000 * rank                             # 各卡数据抽样种子不同
+
     out = OUT / "train" / a.tag
-    out.mkdir(parents=True, exist_ok=True)
-    json.dump({**vars(a), "dtype": M.DTYPE_NAME}, open(out / "args.json", "w"), indent=1)
+    if is_main:
+        out.mkdir(parents=True, exist_ok=True)
+        json.dump({**vars(a), "dtype": M.DTYPE_NAME, "world_size": world}, open(out / "args.json", "w"), indent=1)
     torch.manual_seed(a.seed)
 
     splits = a.split.split(",")
-    sets = [ForkSet(sp, delta=a.delta, max_tf=a.max_tf, seed=a.seed + 13 * i, variant=a.variant, fork_step=a.fork_step)
+    sets = [ForkSet(sp, delta=a.delta, max_tf=a.max_tf, seed=dseed + 13 * i, variant=a.variant, fork_step=a.fork_step)
             for i, sp in enumerate(splits)]
     if len(sets) == 1:
         data = sets[0]
     else:
         w = [float(x) for x in a.split_weights.split(",")] if a.split_weights else [1.0] * len(sets)
-        data = MixForkSet(sets, w, seed=a.seed)
+        data = MixForkSet(sets, w, seed=dseed)
         print("fork sets: " + ", ".join(f"{sp} {len(st)} (w {x})" for sp, st, x in zip(splits, sets, w)), flush=True)
-    full = FullRouteSet(splits[0], tail=a.full_tail, tail_prob=a.full_tail_prob, seed=a.seed) if a.w_full_anchor > 0 else None
+    full = FullRouteSet(splits[0], tail=a.full_tail, tail_prob=a.full_tail_prob, seed=dseed) if a.w_full_anchor > 0 else None
     dag = None
     if a.w_dagger > 0:
         import glob as _glob
         files = sorted(f for g in a.dagger.split(",") for f in _glob.glob(g))
-        dag = DaggerSet(files, pair_splits=splits, max_dev=a.dagger_max_dev, seed=a.seed)
+        dag = DaggerSet(files, pair_splits=splits, max_dev=a.dagger_max_dev, seed=dseed)
         print(f"dagger: {len(files)} files, {len(dag)} / {dag.n_all} states (dev ≤ {a.dagger_max_dev})", flush=True)
     engine, bundle = M.load_engine("hf")
     model = bundle.model
     names = L.add_lora(model, r=a.rank, alpha=a.alpha, dropout=a.dropout)
     params = L.lora_parameters(model)
+    if world > 1:                                            # 各卡 LoRA 初值一致：以 0 号卡为准
+        for prm in params:
+            dist.broadcast(prm.data, 0)
+        print(f"[rank {rank}/{world}] {n_local} samples per iteration", flush=True)
     print(f"LoRA on {len(names)} linear layers, {sum(p.numel() for p in params) / 1e6:.1f}M trainable params; "
           f"{len(data)} forks", flush=True)
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -130,14 +147,14 @@ def main():
         tgt = labels[pos].to(dev)
         return lp, lp.gather(1, tgt[:, None]).squeeze(1)
 
-    log_f = open(out / "log.jsonl", "a")
+    log_f = open(out / "log.jsonl", "a") if is_main else open(os.devnull, "w")
     agg, t0 = {}, time.time()
 
     def add(k, v):
         agg.setdefault(k, []).append(float(v))
 
     for it in range(a.iters):
-        for _ in range(a.accum):
+        for _ in range(n_local):
             s = data.sample()
             f, p = s.fork, s.pair
             hi = max(s.t_w, s.t_s or 0)
@@ -215,6 +232,11 @@ def main():
             add("t_f", s.t_f)
             add("t_w_minus_tf", s.t_w - s.t_f)
 
+        if world > 1:                                        # 梯度求和（损失已按总 accum 归一化）
+            for prm in params:
+                if prm.grad is None:
+                    prm.grad = torch.zeros_like(prm)
+                dist.all_reduce(prm.grad, op=dist.ReduceOp.SUM)
         scaler.unscale_(opt)
         gn = torch.nn.utils.clip_grad_norm_(params, 1.0)
         scaler.step(opt)
@@ -233,10 +255,14 @@ def main():
                 row["both_pos"] = float(np.mean([x > 0 and y > 0 for x, y in zip(agg["delta_a"], agg["delta_b"])]))
             log_f.write(json.dumps(row) + "\n")
             log_f.flush()
-            print(" ".join(f"{k}={v:.4g}" if isinstance(v, float) else f"{k}={v}" for k, v in row.items()), flush=True)
+            if is_main:
+                print(" ".join(f"{k}={v:.4g}" if isinstance(v, float) else f"{k}={v}" for k, v in row.items()), flush=True)
             agg, t0 = {}, time.time()
-        if (it + 1) % a.save_every == 0 or it + 1 == a.iters:
+        if is_main and ((it + 1) % a.save_every == 0 or it + 1 == a.iters):
             L.save_lora(model, out / f"lora_{it + 1}.pt", {"r": a.rank, "alpha": a.alpha, "iter": it + 1, "args": vars(a)})
+    if world > 1:
+        dist.barrier()
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":
