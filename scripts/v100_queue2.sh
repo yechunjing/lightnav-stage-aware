@@ -16,15 +16,15 @@ n=0
 while true; do
   mapfile -t pending < <(grep -v -x -F -f "$DONE" "$Q" | grep -v '^\s*$')
   if [ ${#pending[@]} -eq 0 ]; then
-    # 训练任务结束时会追加评测；还有训练在跑就继续等
-    pgrep -u "$USER" -f "v100_job\.sh [0-9]+ [0-9]+ train " > /dev/null || { log "queue empty, exit"; exit 0; }
-    sleep 120; continue
+    # 队列空时不退出（训练脚本或手动可能随时追加任务）；创建 <队列>.stop 文件可让它退出
+    [ -f "$Q.stop" ] && { log "stop file found, exit"; rm -f "$Q.stop"; exit 0; }
+    sleep 60; continue
   fi
   launched=""
   for line in "${pending[@]}"; do
     read -r kind tag lora extra <<< "$line"
     [ "$lora" != "-" ] && [ ! -f "$lora" ] && continue
-    for g in $GPUS; do
+    for g in $(for x in $GPUS; do echo "$(jobs_on_gpu "$x") $x"; done | sort -n | awk '{print $2}'); do   # 任务最少的卡优先
       free=$(nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits | awk -F', ' -v i="$g" '$1==i {print $2}')
       if [ "$(jobs_on_gpu "$g")" -lt "$MAX_PER_GPU" ] && [ "${free:-0}" -ge "$NEED_MB" ]; then
         port=$((PORT0 + n)); n=$((n + 1))

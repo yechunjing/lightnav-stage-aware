@@ -261,6 +261,8 @@ def main():
         if is_main and ((it + 1) % a.save_every == 0 or it + 1 == a.iters):
             L.save_lora(model, out / f"lora_{it + 1}.pt", {"r": a.rank, "alpha": a.alpha, "iter": it + 1, "args": vars(a)})
     if world > 1:
+        if os.environ.get("SA_DDP_CHECK"):                   # 调试：各卡 LoRA 参数应完全一致
+            print(f"[rank {rank}] param checksum {sum(float(prm.detach().double().sum()) for prm in params):.10e}", flush=True)
         dist.barrier()
         dist.destroy_process_group()
 
