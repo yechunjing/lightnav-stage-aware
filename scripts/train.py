@@ -58,6 +58,7 @@ def main():
     ap.add_argument("--w-dagger", type=float, default=0.0, help="反事实 DAgger 状态上的 SFT 权重（需 --dagger）")
     ap.add_argument("--dagger", default="", help="closed_loop.py --record 的结果文件（glob，可逗号分隔多个）")
     ap.add_argument("--dagger-max-dev", type=float, default=2.0)
+    ap.add_argument("--dagger-min-remain", type=float, default=0.0, help="丢弃离终点（沿路线）不足该值的 DAgger 状态（m）")
     ap.add_argument("--full-tail", type=int, default=15)
     ap.add_argument("--full-tail-prob", type=float, default=0.5)
     ap.add_argument("--margin", type=float, default=1.0)
@@ -108,8 +109,8 @@ def main():
     if a.w_dagger > 0:
         import glob as _glob
         files = sorted(f for g in a.dagger.split(",") for f in _glob.glob(g))
-        dag = DaggerSet(files, pair_splits=splits, max_dev=a.dagger_max_dev, seed=dseed)
-        print(f"dagger: {len(files)} files, {len(dag)} / {dag.n_all} states (dev ≤ {a.dagger_max_dev})", flush=True)
+        dag = DaggerSet(files, pair_splits=splits, max_dev=a.dagger_max_dev, seed=dseed, min_remain=a.dagger_min_remain)
+        print(f"dagger: {len(files)} files, {len(dag)} / {dag.n_all} states (dev ≤ {a.dagger_max_dev}, remain ≥ {a.dagger_min_remain})", flush=True)
     engine, bundle = M.load_engine("hf")
     model = bundle.model
     names = L.add_lora(model, r=a.rank, alpha=a.alpha, dropout=a.dropout)

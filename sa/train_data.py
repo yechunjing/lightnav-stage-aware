@@ -108,7 +108,7 @@ class DaggerSet:
     sample() → dict(video_parts=(hist, t0, rec, k), instr, ans, dev)；视频 = hist 的前 t0 帧 + rec 的前 k+1 帧。
     max_dev：偏离参考折线超过该值的状态丢弃（专家标签不可靠）。"""
 
-    def __init__(self, files: list[str], pair_splits: list[str], max_dev: float = 2.0, seed: int = 0):
+    def __init__(self, files: list[str], pair_splits: list[str], max_dev: float = 2.0, seed: int = 0, min_remain: float = 0.0):
         pairs = {}
         for sp in pair_splits:
             for l in open(PAIRS / f"{sp}.jsonl"):
@@ -126,7 +126,9 @@ class DaggerSet:
                     instr = p["instr_a"] if x["which"] == "a" else p["instr_b"]
                     for k, lab in enumerate(rec["labels"]):
                         n_all += 1
-                        if lab["dev"] <= max_dev:
+                        # min_remain：离终点（沿路线）不足该值的状态不用——专家只在剩余 < 半步时标停止，
+                        # 策略在终点 0.5 m 附近的正确停止会被标成“继续走”（v4a_dag3 因此出现不停）
+                        if lab["dev"] <= max_dev and lab["remain"] >= min_remain:
                             self.items.append((rec["hist"], rec["t0"], rec["file"], k, instr, lab))
         self.n_all = n_all
         self.rng = random.Random(seed + 29)
