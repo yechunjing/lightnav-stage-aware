@@ -120,7 +120,7 @@ outputs/                        生成物（不进 git，见 .gitignore）
 | 推理 / 训练 / 窗口诊断 | `lightnav` | Python 3.11、torch 2.10、transformers 5.8、vLLM；`env/lightnav.yml`、`env/lightnav.pip.txt` |
 | Habitat 渲染 / 闭环 / 完整 episode | `lightnav_habitat` | habitat-sim 0.3.1；`env/habitat.yml` / `env/habitat.explicit.txt` |
 
-环境变量（照 `v100.env` 设置，按自己的路径改）：
+环境变量（模板见 `env/v100.env.example`，复制为 `~/projects/lightnav/v100.env` 后按自己的路径改）：
 
 ```bash
 export SA_WS=$HOME/projects/lightnav

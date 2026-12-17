@@ -730,7 +730,7 @@ $LIGHTNAV_ENV/bin/python scripts/r2r_summary.py r2r_base r2r_<tag>              
 | `scripts/diagnose.py`、`diagnose_window.py` | t_f 处诊断、分岔窗口诊断 |
 | `scripts/policy_server.py` + `closed_loop.py` / `eval_r2r.py` | 模型端 + 分岔闭环 / 完整 episode 评测 |
 | `scripts/diag_summary.py`、`window_summary.py`、`closed_loop_compare.py`、`r2r_summary.py` | 汇总与成对检验 |
-| `scripts/v100_run.sh`、`v100_eval.sh`、`v100_eval_r2r.sh`、`v100_queue.sh`、`v100_v4.sh` | V100 实验流水线与排队（旧版） |
+| `scripts/v100_run.sh`、`v100_eval.sh`、`v100_eval_r2r.sh`、`v100_eval_r2r_full.sh`、`v100_queue.sh` | V100 实验流水线与排队（`v100_eval_r2r_full.sh`：全量 1,839 个 episode 的分片评测） |
 | `scripts/v100_job.sh`、`v100_queue2.sh` | 队列第二版：单个任务（goal / fork / window / r2r / train）与每卡至多 2 个任务的排队 |
 | `scripts/closed_loop.py --to-goal`、`goal_compare.py` | 分岔起点到终点的闭环与汇总（§5.9） |
 | `scripts/mine_branches.py`、`render_branches.py`、`gen_suffix.py`、`vlm_probe.py`、`build_syn_pairs.py` | 扩展反事实数据流水线（§5.11） |
