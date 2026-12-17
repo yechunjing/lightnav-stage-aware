@@ -1,104 +1,247 @@
-# stage_aware：阶段感知的指令—行为对齐（研究点二）
+# stage_aware：阶段感知的反事实学习（研究点二）
 
-在 LightNav-0 上研究路线分岔处的指令—行为对齐。上游代码 `../LightNav-0/` 不修改，本目录只放我们自己的代码。
+在 LightNav-0（Qwen3-VL-4B）上研究 R2R-CE 路线分岔处的指令—行为对齐；
+上游代码 `../LightNav-0/` 不修改，本目录只放我们自己的代码。
 
-> 复现步骤（环境、数据、训练、评测、对答案）见 [REPRODUCE.md](REPRODUCE.md)；
-> 方法、指标定义、全部结果与版本演进见 [docs/PROGRESS.md](docs/PROGRESS.md) 和 [docs/paper_draft.md](docs/paper_draft.md)。
-
-## 目录
+核心做法：在 R2R 路线上构造**反事实配对**
+`(H, I_A, I_B, G_A, G_B, t_f)` —— 同一历史 H、同一分岔位置，两条共享前缀、后缀不同的指令 I_A / I_B，
+各自对应沿分支 A / B 的专家参考动作 G_A / G_B。用 LoRA 微调（r=16、α=32，语言模型全部线性层，33M 参数，
+视觉编码器冻结，1,200 步）。主方法 **v4a** 的损失为：
 
 ```
-sa/                    库代码
-  paths.py             所有路径
-  routes.py            R2R-CE 路线读取、分岔匹配（构建流程 ①、③ 的夹角筛选）
-  fgr2r.py             FGR2R 前缀/后缀切分并映射回原文（构建流程 ②）
-  lightnav_model.py    LightNav-0 输入构造、贪婪解码、teacher-forced 打分（含 KV 缓存版）
-  rvq.py               轨迹码本编码 / 解码（参考轨迹 → 3 个 <act_l*> token），只依赖 numpy
-  expert.py            沿参考折线行驶的专家、自我坐标变换、apos / opos 标签
-  habitat_utils.py     habitat_sim 渲染、导航网格测地线（只在 habitat 环境导入）
-scripts/
-  build_pairs.py       生成指令级配对样本 → outputs/pairs/<split>.jsonl
-  check_backends.py    HF 与 vLLM 两个后端的一致性检查
-  check_render.py      habitat_sim 直接渲染与评测录像是否一致
-  gen_forks.py         阶段 1：每个分岔的导航历史帧与逐步参考动作 → outputs/forks/<split>/
-  viz_fork.py          画一个分岔：俯视图 + t_f 处画面与两条参考轨迹
-  check_cached.py      KV 缓存打分与整段前向是否一致
-  diagnose.py          阶段 2：t_f 处开环诊断 + 共同阶段 KL → outputs/diag/<split>.jsonl
-  diag_summary.py      汇总诊断指标
-run_lightnav.sh        在 lightnav 推理环境中运行脚本（设好 PYTHONPATH 与 NVIDIA 库路径）
-outputs/               生成物（不入 git）
+L = L_sft + L_branch + 0.2·L_shared + L_anchor + L_full
 ```
 
-## 环境
+| 损失 | 作用位置 | 作用 |
+|---|---|---|
+| L_sft | 分岔窗口 [t_f, t_v] 随机一步（中性历史） | 行为克隆：I_A→G_A，I_B→G_B |
+| L_branch | 同一步 | 间隔排序：要求两条指令的动作概率拉开（margin m=1） |
+| L_shared | 共同阶段 T_s 一步 | 两条指令动作分布对称 KL一致（停止梯度），抑制后缀提前泄漏 |
+| L_anchor | 共同阶段同一步 | KL(基座‖当前)，替代不可用的原始导航监督 |
+| L_full | 完整路线随机一步（50% 取最后 15 步） | KL(基座‖当前)，保住终点停止行为 |
 
-| 用途 | 解释器 |
-|---|---|
-| 数据处理（无外部依赖） | `/home/ubuntu/miniforge3/bin/python` |
-| 模型推理 / 打分 | `./run_lightnav.sh <script>`（lightnav conda 环境，torch 2.10 / transformers 5.8 / vLLM 0.19.1） |
-| Habitat 渲染 | `/home/ubuntu/miniforge3/envs/habitat/bin/python`（habitat-sim 0.3.1） |
+关键结果（V100 fp16 + 按位置约束解码，详见 `docs/paper_draft.md`）：
 
-## 已验证的结论
+| 指标 | 基座 | v4a seed 0 | v4a seed 1 |
+|---|---:|---:|---:|
+| 窗口诊断 0.75 m 双向正确 % | 54.2 | **66.5** | **66.3** |
+| 闭环 配对可区分成功 %（567 个可区分分岔） | 42.3 | **48.0** | **49.7** |
+| 完整 episode 200 子集 SR / SPL % | 66.5 / 60.6 | 71.5 / 62.3 | 67.5 / 59.7 |
+| 完整 episode 500 子集 SR / SPL % | 64.4 / 59.8 | 69.4 / 61.2 | — |
+| 完整 episode 全量 1,839 SR / SPL % | 68.41 / 62.86 | 评测中 | — |
 
-**配对数据（构建流程 ①–③）可复现**：`build_pairs.py` 得到的计数与报告表 2-7 完全一致。
+消融链：仅 SFT（`abl_sft`）停止行为崩掉（SPL 33.6、步数 215）；加 L_full（`sft_full`）停止修回但 SPL 仍低 9.6、
+闭环 43.2%；再加两项约束（v4a）绑定提升且 SPL 回到基座水平。每层缺一不可。
 
-| | train | val-unseen |
-|---|---:|---:|
-| 分岔路线对 | 5,180 | 1,025 |
-| 转向分岔（θ ≥ 45°） | 2,695 | 669 |
-| 可构造配对的路线对 | 2,445 | 651 |
-| 指令级配对 | 18,876 | 5,403 |
+---
 
-其中 2,522 / 551 个样本的 S_B 是 B 的整条指令（B 的首条子指令就覆盖分支边），记为 `suffix_b_whole=true`，这类后缀会重复描述 B 自己的前段路线，分析时可单独统计。
+## 仓库结构
 
-**HF 前向必须显式传入 3D 位置编码**（`check_backends.py`，episode 664 的 94 个决策步）：
+```
+sa/                             核心库（12 个模块）
+  paths.py                        所有路径（相对 stage_aware/.. 解析）
+  routes.py                       读 R2R-CE 路线、找分岔、夹角筛选
+  fgr2r.py                        FGR2R 子指令对齐 → 前缀/后缀切分回原文
+  expert.py                       标定过的专家（纯追踪）、apos/opos 标签、自我坐标
+  rvq.py                          RVQ 轨迹码本编解码（numpy）
+  lightnav_model.py               LightNav-0 输入构造、贪婪解码、受限解码、打分
+  lora.py                         LoRA 实现 + lora_disabled（向基座蒸馏）
+  train_data.py                   ForkSet / FullRouteSet / DaggerSet
+  habitat_utils.py                habitat 渲染、测地线（只在 habitat 环境导入）
+  shard.py  wire.py               分片、policy_server 通信
+scripts/                        45 个脚本
+  build_pairs.py                  ①–③ 指令级反事实配对（纯 CPU）
+  gen_forks.py  gen_neutral.py  gen_full.py   ④ 渲染历史帧与逐步标签（habitat）
+  train.py                        阶段感知训练
+  diagnose_window.py              开环窗口诊断
+  closed_loop.py                  分岔闭环（原口径 / --to-goal）
+  eval_r2r.py                     完整 episode 评测
+  policy_server.py                模型端（评测用）
+  window_summary.py / goal_compare.py / closed_loop_compare.py / r2r_summary.py / r2r_bootstrap.py  汇总与检验
+  v100_*.sh                       流水线、排队、评测启动脚本
+  mine_branches.py  render_branches.py  gen_suffix.py  vlm_probe.py  build_syn_pairs.py   合成数据实验（已放弃）
+env/                            conda / pip 环境清单
+docs/PROGRESS.md                研究进展详史（指标定义、全部结果、版本演进、运行手册）
+docs/paper_draft.md             论文草稿（方法 + 全部结果表）
+run_lightnav.sh                 在 lightnav 环境运行脚本的包装
+outputs/                        生成物（不进 git，见 .gitignore）
+```
 
-| 解码方式 | 与 vLLM 完全一致的步 |
-|---|---:|
-| LightNav 自带 HF `generate` | 10.6% |
-| 本仓库 `greedy_tf`（显式 3D M-RoPE 位置） | 87.2% |
+---
 
-原因：transformers 5.8 的 Qwen3-VL 在缺少 `mm_token_type_ids` 时把视频 token 的位置退化为 1D 文本位置，
-而 LightNav 的 HF 路径恰好丢掉了数据处理器给出的 `position_ids`。显式传入数据处理器用 `get_rope_index`
-算出的 3D 位置（训练时所用）后，剩余 12 步差异全部是 bf16 下的并列或相差一个量化单位（0.0625/0.125），
-teacher-forced argmax 与 vLLM 的逐 token 一致率为 95–100%。**训练与打分都必须走 `lightnav_model._forward_inputs`。**
+## 复现指南
 
-**渲染等价**（`check_render.py`）：在 episode 664 记录的位姿上用 habitat_sim 直接渲染（480×270，HFOV 120°，相机高 0.88 m），
-与评测时录下的画面 PSNR ≈ 38 dB，高于一次 JPEG(q=90) 压缩本身的 36.5 dB，差异只来自录像的 JPEG 压缩。
+### 1. 目录布局（必须保持）
 
-**专家标定**（`expert.py`，以 episode 664 的模型实际输出为准）：前进 0.15 m/步，行进中转角 ≤ 20°/步，
-航向偏差 > 60° 时原地转 30°/步，纯追踪前视 0.6 m，位置经导航网格 `try_step` 滑动约束。
-从模型实际位姿出发，专家 10 步轨迹与模型输出航点的 ADE 中位数 5.6 cm。
-apos 标签取参考路线前方 2.8 m 内最远的**可见**点（按深度图判断遮挡），与模型 apos 相差 ≤ 1 格的比例 76.6%
-（不考虑遮挡时 60.6%：拐角后的路线点会投影到墙上）。opos 标签为 episode 终点的投影（深度遮挡判断，不可见为 0）。
+`sa/paths.py` 用相对路径找数据：`WORKSPACE = stage_aware/..`，所有数据都在 `<ROOT>/LightNav-0/` 下。
 
-**分岔样本**（`gen_forks.py`，val-unseen）：1,089 个有向分岔（2 个两条参考轨迹始终不分离，舍弃），
-覆盖 5,391 / 5,403 个指令级配对；272 条路线 A 共 11,568 帧（1.5 GB）。
-train：3,813 个有向分岔（42 个不分离、4 个路线在 t_f 附近结束，舍弃），覆盖 18,663 / 18,876 个配对；1,377 条路线 A 共 52,932 帧（6.5 GB），t_f 中位数 29 步。t_f 中位数 35 步，
-t_f 在到达分岔节点 v 之前中位 8 步（约 1.2 m，10 步航点的视野为 1.5 m）；t_f 处 100% 的配对轨迹 token 不同。
+```
+<ROOT>/                                # 默认 ~/projects/lightnav
+├── LightNav-0/                        # 上游代码与数据，不修改
+│   ├── src/  habitat_server/
+│   ├── checkpoints/LightNav-0/        # 基座权重 + action_tokenizer（9.1 GB）
+│   └── data/
+│       ├── datasets/R2R_VLNCE_v1-3_preprocessed/   # R2R-CE 数据（251 MB）
+│       ├── datasets/FGR2R/                         # FGR2R 子指令标注（15 MB）
+│       └── scene_datasets/mp3d/                    # MP3D *.glb + *.navmesh（6.0 GB）
+└── stage_aware/                       # 本仓库（代码 + docs + outputs/）
+```
 
-**共同阶段的定义**：Δ = 5 时，t < t_f − Δ 内两条参考轨迹相距 > 5 cm 的分岔仅 4.4%，轨迹 token 99% 相同；
-但 apos 看前方 2.8 m，比轨迹更早进入不同分支（中位在 t_f 前 9 步就不同）。诊断与训练中共同阶段取
-T_s = {t < min(t_f − Δ, t_same)}，t_same 为两条分支参考动作首次不同的决策步（中位 |T_s| = 26 步，6.3% 的分岔为空）。
-报告 2.2.2 节 T_s = {t < t_f − Δ} 的表述需要相应补充。
+### 2. 外部资源清单（不在 git 里）
 
-**KV 缓存打分**（`check_cached.py`）：与整段前向的逐 token log p 在 bf16 误差内一致（≤ 0.14），贪婪解码完全相同；
-一次提示编码 0.13–0.25 s。
+| 路径 | 来源 | 大小 |
+|---|---|---:|
+| `LightNav-0/`（代码） | github.com/lightorigins/LightNav-0 | — |
+| `LightNav-0/checkpoints/LightNav-0/` | Hugging Face `LightOriginsHQ/LightNav-0`（或 ModelScope 同名） | 9.1 GB |
+| `LightNav-0/data/datasets/R2R_VLNCE_v1-3_preprocessed/` | R2R-CE 官方数据 | 251 MB |
+| `LightNav-0/data/datasets/FGR2R/` | FGR2R 标注 `FGR2R_{train,val_seen,val_unseen}.json` | 15 MB |
+| `LightNav-0/data/scene_datasets/mp3d/` | Matterport3D 场景，**只需 `*.glb` 与 `*.navmesh`**（MP3D 协议禁止公开再分发，只能按协议下载或机器间拷贝） | 6.0 GB |
 
-**待定的度量问题**：t_f 处参考动作的逐 token 精确似然普遍很低（l0 约 −4.5，l1/l2 可到 −13；apos 偏 3 格即 −11），
-主要反映专家标签与模型自身众数的细粒度差异。d̄ 中这部分在两条指令间相减抵消，但 Both+ 要求 Δ_A、Δ_B 各自为正，
-会受标签偏差影响。`diag_summary.py` 同时给出报告口径（exact4）、粗粒度口径（apos ±1 格邻域 + l0）
-与贪婪解码轨迹的分支判断，待全量结果出来后决定采用哪种。
+**可选**：如果不想重跑 habitat 渲染，可以直接拷贝师兄/师姐的中间产物（都来自 R2R-CE **train** split）：
 
-## 在 V100 服务器上运行
+| 路径 | 用途 | 大小 |
+|---|---|---:|
+| `outputs/pairs/{train,val_unseen}.jsonl` | 指令级配对 | 114 MB |
+| `outputs/forks/train_neutral/` | 训练用中性历史分岔样本 | 9.4 GB |
+| `outputs/forks/train_full/` | L_full 用的完整路线历史 | 13 GB |
+| `outputs/forks/val_unseen_neutral/` | 窗口诊断评测用 | 1.9 GB |
+| `outputs/forks/val_unseen/` | 闭环评测用的沿 A 历史 | 1.5 GB |
+| `outputs/train/v4a/` | v4a 权重（`lora_1200.pt` 265 MB）与训练日志 | 1.0 GB |
+| `outputs/diag/`、`outputs/closed_loop/`、`outputs/r2r/` | 评测结果（对答案用） | ~0.2 GB |
 
-V100 没有 bf16 硬件支持，快的路径只有 fp16。所有模型调用都按环境变量 `SA_DTYPE`（`bf16` 默认 | `fp16` | `fp32`）选择精度：
-LightNav-0 仍以 bf16 加载，加载后整体转换；训练在 fp16 下自动启用动态损失缩放。换精度后，基座也要在同一精度下重测，
-不能直接与本机 bf16 的数值对比。`scripts/check_dtype.py` 检查 fp16 是否溢出、与 bf16 结果的一致率。
+注意：`outputs/` 被 `.gitignore` 排除，不进 git；不要上传到公开仓库。
 
-- 环境与数据：`scripts/setup_v100.sh {code|ckpt|data|env_lightnav|env_habitat|regen|check}`（逐段执行）。
-  只需 MP3D 的 `.glb` 与 `.navmesh`（6 GB），权重从 Hugging Face 下载；MP3D 协议禁止公开再分发，只能机器间直接拷贝。
-- V100 上的布局：项目 `~/projects/lightnav/{LightNav-0,stage_aware}`，conda 命名环境 `lightnav`（推理 / 训练，含 git）与 `lightnav_habitat`（渲染）；`source ~/projects/lightnav/v100.env` 设置 `LIGHTNAV_ENV`、`HABITAT_PY`、`SA_DTYPE=fp16`。
-- V100 可访问 PyPI / 清华镜像 / PyTorch 官方源 / conda-forge / aihabitat / ModelScope，不能访问 GitHub 与 Hugging Face；代码与数据经用户 Mac 的反向隧道（本机 `ssh v100`）传输（`scripts/transfer_v100.sh`）。
-- 多卡：训练不分片，每组配置占一张卡并行；诊断与闭环用 `scripts/multi_gpu.sh {closed_loop|window|diag} <tag> [lora]`
-  按连续分片拆到 `GPUS` 指定的卡上，跑完自动合并。
-- V100 的驱动（550.54.15，.run 安装）没有带 NVIDIA EGL，habitat-sim 无法离屏渲染；按 `setup_v100.sh egl` 在用户目录放入同版本的 `libnvidia-gl` 库后，V100 渲染与本机逐像素一致（PSNR 138 dB）。
+### 3. 环境
+
+需要两个 conda 环境（清单在 `env/`）：
+
+| 用途 | 环境 | 说明 |
+|---|---|---|
+| 推理 / 训练 / 窗口诊断 | `lightnav` | Python 3.11、torch 2.10、transformers 5.8、vLLM；`env/lightnav.yml`、`env/lightnav.pip.txt` |
+| Habitat 渲染 / 闭环 / 完整 episode | `lightnav_habitat` | habitat-sim 0.3.1；`env/habitat.yml` / `env/habitat.explicit.txt` |
+
+环境变量（照 `v100.env` 设置，按自己的路径改）：
+
+```bash
+export SA_WS=$HOME/projects/lightnav
+export LIGHTNAV_ENV=$HOME/anaconda3/envs/lightnav
+export HABITAT_PY=$HOME/anaconda3/envs/lightnav_habitat/bin/python
+export SA_DTYPE=fp16          # V100 没有 bf16 硬件；训练和评测都用 fp16
+```
+
+运行约定：
+
+- 模型相关脚本一律 `./run_lightnav.sh <scripts/xxx.py> ...`（设置 PYTHONPATH 与 NVIDIA 库路径）
+- habitat 相关脚本用 `$HABITAT_PY scripts/xxx.py ...`
+- 数据构造前两步（`build_pairs.py`）纯 Python，任意环境即可
+- **所有评测数字都来自 V100 fp16 + 按位置约束解码（`--constrained`）**；换精度/换卡请重测基座，不要混表
+- V100 驱动没有 EGL 时，habitat 离屏渲染需要 `v100.env` 里的 `__EGL_VENDOR_LIBRARY_FILENAMES`（见 `scripts/setup_v100.sh`）；其他卡一般不需要
+
+### 4. 从零构造数据（可选，可跳过）
+
+若已有上表的 `outputs/` 中间产物，直接跳到第 5 节。
+
+```bash
+source ~/projects/lightnav/v100.env
+cd ~/projects/lightnav/stage_aware
+
+# ①–③ 指令级反事实配对（纯 CPU，秒级）
+python scripts/build_pairs.py --split train
+python scripts/build_pairs.py --split val_unseen
+
+# ④ 渲染与标签（habitat 环境；train 共约 5 万帧，耗时较长，可用 --shard i/n 多卡）
+$HABITAT_PY scripts/gen_forks.py   --split train          # 沿路线 A 的历史（闭环评测 / gen_full 需要）
+$HABITAT_PY scripts/gen_forks.py   --split val_unseen
+$HABITAT_PY scripts/gen_neutral.py --split train --all-steps          # 中性历史（训练用）
+$HABITAT_PY scripts/gen_neutral.py --split val_unseen --all-steps     # 窗口诊断用
+$HABITAT_PY scripts/gen_full.py    --split train          # 完整路线历史（L_full 用）
+```
+
+产物：`outputs/pairs/{split}.jsonl`、`outputs/forks/{split}/`（沿 A）、`outputs/forks/{split}_neutral/`（中性）、
+`outputs/forks/train_full/`（完整路线）。统计见 `outputs/pairs/*_summary.json`：
+train 3,813 个分岔 / 18,663 个配对；val-unseen 1,089 个分岔 / 5,391 个配对。
+
+### 5. 训练 v4a
+
+对应参数就是 `outputs/train/v4a/args.json` 的内容：
+
+```bash
+source ~/projects/lightnav/v100.env
+cd ~/projects/lightnav/stage_aware
+CUDA_VISIBLE_DEVICES=0 ./run_lightnav.sh scripts/train.py \
+  --tag v4a --split train --variant _neutral --fork-step window \
+  --g-tokens coarse --sft-tokens full \
+  --w-sft 1 --w-branch 1 --w-shared 0.2 --w-anchor 1 --w-full-anchor 1 \
+  --full-tail 15 --full-tail-prob 0.5 --margin 1 --delta 5 \
+  --iters 1200 --accum 4 --lr 1e-4 --warmup 50 \
+  --rank 16 --alpha 32 --dropout 0.05 --seed 0 --save-every 300
+```
+
+- 产物：`outputs/train/v4a/lora_1200.pt`（约 265 MB）和 `log.jsonl`
+- 第二个 seed：同上命令，`--tag v4a_s1 --seed 1`（论文里 v4a 用 seed 0/1 两次验证）
+- 耗时约 9 小时 / 单张 V100，显存约 10–12 GB（长 t_f 样本被 `--max-tf 120` 跳过）
+- `scripts/v100_run.sh <GPU> <TAG> <PORT> --w-full-anchor 1` 是"训练 → 完整 episode → 窗口诊断 → 分岔闭环"一条龙包装（`scripts/v100_job.sh` 是排队版）
+
+### 6. 评测
+
+**6.1 开环窗口诊断（决策层）**
+
+```bash
+./run_lightnav.sh scripts/diagnose_window.py --sample 800 --tag base_v100 --constrained
+./run_lightnav.sh scripts/diagnose_window.py --sample 800 --tag v4a --constrained \
+    --lora outputs/train/v4a/lora_1200.pt
+python scripts/window_summary.py outputs/diag/window_base_v100.jsonl outputs/diag/window_v4a.jsonl
+```
+
+在分岔前 ≈1.2 / 0.75 / 0.3 m 三个位置做单步贪婪解码，报双向正确率 / 两条指令走同一分支比例。
+
+**6.2 分岔闭环（`--to-goal`，主指标）**
+
+```bash
+./run_lightnav.sh scripts/policy_server.py --port 6500 --constrained \
+    --lora outputs/train/v4a/lora_1200.pt &
+$HABITAT_PY scripts/closed_loop.py --split val_unseen --policy server --port 6500 \
+    --tag v4a --to-goal --shard 0/2
+$HABITAT_PY scripts/closed_loop.py --split val_unseen --policy server --port 6500 \
+    --tag v4a --to-goal --shard 1/2
+python scripts/goal_compare.py base_v100 v4a      # 567 个可区分分岔上的配对可区分成功
+```
+
+从 t_f−5 步出发、最多 200 步；停止时到本指令终点测地线距离 < 3 m 且离另一终点 ≥ 3 m 为可区分成功。
+基座同样流程，`--tag base_v100`（不带 `--lora`）。专家自检：`--policy expert`。
+
+**6.3 完整 episode（通用导航）**
+
+```bash
+./run_lightnav.sh scripts/policy_server.py --port 6500 --constrained \
+    --lora outputs/train/v4a/lora_1200.pt &
+$HABITAT_PY scripts/eval_r2r.py --policy server --port 6500 --tag r2r_v4a_full \
+    --sample 0 --shard 0/3          # 全量 val_unseen 1,839 个（与 LightNav-0 论文口径一致）
+# 也可 --sample 500 --seed 0（旧口径子集）；多卡时 shard 0/3,1/3,2/3 各用一张卡
+python scripts/r2r_summary.py r2r_base_full r2r_v4a_full     # 自动合并 shard，成对检验
+```
+
+- 基座：同样命令不带 `--lora`，`--tag r2r_base_full`
+- 可用 `scripts/v100_eval_r2r_full.sh <GPU> <TAG> <端口> <shard i/n> [lora.pt]` 一键起一个 shard
+- 置信区间脚本：`scripts/r2r_bootstrap.py`
+- 注意：成功判定 = 结束时到目标测地线距离 < 3 m，至多 500 步，动力学与 habitat-lab VLN-CE 一致
+
+### 7. 对答案（v4a seed 0 / seed 1 vs 基座）
+
+见本文开头的表；各配置完整表与 z 值见 `docs/paper_draft.md` §4。
+
+### 8. 常见注意事项
+
+- `LightNav-0/` 上游代码不要修改；我们的改动全在 `stage_aware/`
+- 评测一律 `--constrained`；训练/评测统一 fp16，不要混用 bf16 的数字比较
+- `outputs/`、`logs/`、模型权重、数据都不进 git（`.gitignore` 已排除 `outputs/`）
+- 训练只用 R2R-CE **train** split（场景与 val_unseen 完全不重叠）；val_unseen 只用于评测与诊断
+- 合成反事实数据（`train_syn`）与反事实 DAgger（`dagger`）是已放弃的负面结果，复现主结果不需要
+- 指标定义与术语（t_f、t_v、共同阶段 T_s、配对可区分成功等）见 `docs/PROGRESS.md` §4 与 §11
+
+---
+
+## 文档
+
+- `docs/paper_draft.md` —— 论文草稿：问题、方法、评测协议、全部结果、消融、负面结果与局限
+- `docs/PROGRESS.md` —— 研究进展详史：指标定义、开发过程、全部实验数字、版本演进、V100 运行手册
