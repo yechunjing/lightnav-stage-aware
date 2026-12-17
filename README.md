@@ -2,6 +2,9 @@
 
 在 LightNav-0 上研究路线分岔处的指令—行为对齐。上游代码 `../LightNav-0/` 不修改，本目录只放我们自己的代码。
 
+> 复现步骤（环境、数据、训练、评测、对答案）见 [REPRODUCE.md](REPRODUCE.md)；
+> 方法、指标定义、全部结果与版本演进见 [docs/PROGRESS.md](docs/PROGRESS.md) 和 [docs/paper_draft.md](docs/paper_draft.md)。
+
 ## 目录
 
 ```
