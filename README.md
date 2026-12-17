@@ -105,10 +105,16 @@ outputs/                        生成物（不进 git，见 .gitignore）
 | `outputs/forks/train_full/` | L_full 用的完整路线历史 | 13 GB |
 | `outputs/forks/val_unseen_neutral/` | 窗口诊断评测用 | 1.9 GB |
 | `outputs/forks/val_unseen/` | 闭环评测用的沿 A 历史 | 1.5 GB |
-| `outputs/train/v4a/` | v4a 权重（`lora_1200.pt` 265 MB）与训练日志 | 1.0 GB |
+| `outputs/train/v4a/`、`v4a_s1/` | 主方法 v4a 的 seed 0 / seed 1 权重（`lora_1200.pt` 各 253 MB）与训练日志；只要最终权重可只拷 `lora_1200.pt` + `args.json` + `log.jsonl` | 1.0 GB ×2 |
+| `outputs/train/abl_sft/`、`sft_full/` | 消融“仅 SFT”“无约束 + 蒸馏”的权重与日志 | 1.0 GB ×2 |
+| `outputs/v1_v3_weights/` | 第 1–3 版权重与当时的诊断/闭环结果 | 0.8 GB |
 | `outputs/diag/`、`outputs/closed_loop/`、`outputs/r2r/` | 评测结果（对答案用） | ~0.2 GB |
+| `outputs/audits/`、`outputs/checks/` | v4a SR 核查 CSV、fp16/fp32 一致性检查 | <5 MB |
 
-注意：`outputs/` 被 `.gitignore` 排除，不进 git；不要上传到公开仓库。
+注意：
+- `outputs/` 被 `.gitignore` 排除，不进 git；不要上传到公开仓库。
+- 有了 `outputs/pairs/` 和 `outputs/forks/` 后，训练和评测**不需要** `FGR2R`；只有重跑第 4 节从零构造配对时才要。
+- `outputs/forks/train/`（沿 A 历史，6.6 GB）只在重跑 `gen_full.py` 时需要；`outputs/branches/`、`outputs/forks/train_syn*`、`outputs/dagger/` 是已放弃的负面结果，可不拷。
 
 ### 3. 环境
 
