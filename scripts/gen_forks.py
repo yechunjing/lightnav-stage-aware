@@ -1,6 +1,6 @@
 """阶段 1：为分岔配对生成导航历史与参考动作（在 habitat conda 环境中运行）。
 
-  /home/ubuntu/miniforge3/envs/habitat/bin/python scripts/gen_forks.py --split val_unseen
+  $HABITAT_PY scripts/gen_forks.py --split val_unseen
 
 对每个分岔（route_a, va, route_b, vb）：
   1. 路线 A 的参考折线 = 依次连接 A 各节点的导航网格测地线；B' = A 到分岔节点 v 为止 + v 之后依次连接 B 各节点的测地线。

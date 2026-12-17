@@ -1,6 +1,6 @@
 """检查：在 episode 664 记录的位姿上用 habitat_sim 直接渲染，是否与评测时录下的画面一致。
 
-  /home/ubuntu/miniforge3/envs/habitat/bin/python scripts/check_render.py
+  $HABITAT_PY scripts/check_render.py
 """
 
 import glob

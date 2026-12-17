@@ -1,8 +1,8 @@
 """闭环分岔测试（报告 2.2.3 节 CFS / PDR），在 habitat 环境中运行。
 
   ./run_lightnav.sh scripts/policy_server.py --port 6111 &          # 模型端
-  /home/ubuntu/miniforge3/envs/habitat/bin/python scripts/closed_loop.py --split val_unseen --policy server
-  /home/ubuntu/miniforge3/envs/habitat/bin/python scripts/closed_loop.py --policy expert   # 测试框架自检
+  $HABITAT_PY scripts/closed_loop.py --split val_unseen --policy server
+  $HABITAT_PY scripts/closed_loop.py --policy expert   # 测试框架自检
 
 每个可构造配对的路线对取一个有向分岔与一组指令对。智能体置于路线 A 第 t_f − Δ 步的位姿，
 此前的观测沿用渲染历史，此后由策略自主决策，至多 60 个决策步；I_A、I_B 各执行一次。

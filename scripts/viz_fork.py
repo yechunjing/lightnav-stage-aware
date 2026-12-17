@@ -1,6 +1,6 @@
 """可视化一个分岔的生成结果：俯视图（A、B' 参考折线，专家位姿，t_f 与 v）+ t_f 处画面（两条参考轨迹与 apos 标签）。
 
-  /home/ubuntu/miniforge3/envs/habitat/bin/python scripts/viz_fork.py --split val_unseen --a 280 --b 3391
+  $HABITAT_PY scripts/viz_fork.py --split val_unseen --a 280 --b 3391
 """
 
 import argparse

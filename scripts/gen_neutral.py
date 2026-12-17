@@ -1,6 +1,6 @@
 """中性历史：沿共享路段直行到分岔节点 v（不向任一分支转），用于测量“越靠近 v 绑定是否越好”。
 
-  /home/ubuntu/miniforge3/envs/habitat/bin/python scripts/gen_neutral.py --split val_unseen
+  $HABITAT_PY scripts/gen_neutral.py --split val_unseen
 
 gen_forks.py 的历史沿路线 A 行驶，t_f 之后约 4 步专家就开始向 A 转（纯追踪前视 0.6 m），
 越靠近 v 的画面越偏向 A，不适合比较两条指令。这里专家跟随“共享路段 + 沿最后一段方向直线延长”的折线，
