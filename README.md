@@ -1,5 +1,7 @@
 # stage_aware：阶段感知的反事实学习（研究点二）
 
+GitHub 仓库：https://github.com/yechunjing/lightnav-stage-aware（私有）
+
 在 LightNav-0（Qwen3-VL-4B）上研究 R2R-CE 路线分岔处的指令—行为对齐；
 上游代码 `../LightNav-0/` 不修改，本目录只放我们自己的代码。
 

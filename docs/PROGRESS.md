@@ -661,7 +661,8 @@ Qwen3-VL-8B 在能看到两条分支画面的条件下，双向正确只有 69.3
 - **V100 不能访问 GitHub、Hugging Face、pypi.nvidia.com**；能访问 PyPI、清华镜像、PyTorch 官方源、conda-forge、aihabitat、ModelScope。
 - git：`~/projects/lightnav/stage_aware` 是工作副本，`origin` 指向同目录下的裸仓库 `../stage_aware.git`。
   在 V100 上改完代码：`git commit` 后 `git push origin master`（保持裸仓库同步）。git 可执行文件在 `~/anaconda3/envs/lightnav/bin/git`（系统没有 git，无 sudo），提交身份已配置为用户本人。
-  GitHub 上的 `haonan-ai/zhongqi` 的 `stage_aware` 分支只能由能上 GitHub 的机器（5060 Ti 主机或用户 Mac）从裸仓库拉取后推送，作为备份。
+  自己的 GitHub 仓库（私有）：`https://github.com/yechunjing/lightnav-stage-aware`，分支 `main`；工作副本的 `github` remote 指向它。
+  从 V100 推送需走当前可用代理（`git -c http.proxy=http://127.0.0.1:17897 -c https.proxy=http://127.0.0.1:17897 push github master:main`；`~/.gitconfig` 里的 7890 代理已失效），用 PAT 认证，不要把 PAT 写进配置。
 - 5060 Ti 主机此前用专用密钥登录 V100（`~/.ssh/authorized_keys` 中备注 `stage_aware@5060ti->v100` 的一行）；不再需要时可删除该行。
 
 ### 8.2 目录
