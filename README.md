@@ -20,7 +20,7 @@ L = L_sft + L_branch + 0.2·L_shared + L_anchor + L_full
 | L_anchor | 共同阶段同一步 | KL(基座‖当前)，替代不可用的原始导航监督 |
 | L_full | 完整路线随机一步（50% 取最后 15 步） | KL(基座‖当前)，保住终点停止行为 |
 
-关键结果（V100 fp16 + 按位置约束解码，详见 `docs/paper_draft.md`）：
+关键结果（V100 fp16 + 按位置约束解码，完整表见 `docs/PROGRESS.md` §11.5）：
 
 | 指标 | 基座 | v4a seed 0 | v4a seed 1 |
 |---|---:|---:|---:|
@@ -62,7 +62,6 @@ scripts/                        45 个脚本
   mine_branches.py  render_branches.py  gen_suffix.py  vlm_probe.py  build_syn_pairs.py   合成数据实验（已放弃）
 env/                            conda / pip 环境清单
 docs/PROGRESS.md                研究进展详史（指标定义、全部结果、版本演进、运行手册）
-docs/paper_draft.md             论文草稿（方法 + 全部结果表）
 run_lightnav.sh                 在 lightnav 环境运行脚本的包装
 outputs/                        生成物（不进 git，见 .gitignore）
 ```
@@ -228,7 +227,7 @@ python scripts/r2r_summary.py r2r_base_full r2r_v4a_full     # 自动合并 shar
 
 ### 7. 对答案（v4a seed 0 / seed 1 vs 基座）
 
-见本文开头的表；各配置完整表与 z 值见 `docs/paper_draft.md` §4。
+见本文开头的表；各配置完整表与 z 值见 `docs/PROGRESS.md` §11.5。
 
 ### 8. 常见注意事项
 
@@ -243,5 +242,4 @@ python scripts/r2r_summary.py r2r_base_full r2r_v4a_full     # 自动合并 shar
 
 ## 文档
 
-- `docs/paper_draft.md` —— 论文草稿：问题、方法、评测协议、全部结果、消融、负面结果与局限
 - `docs/PROGRESS.md` —— 研究进展详史：指标定义、开发过程、全部实验数字、版本演进、V100 运行手册
